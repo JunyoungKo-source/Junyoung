@@ -1,0 +1,15 @@
+Input_data/*
+!Input_data/README.md
+!Input_data/Raw_source/
+Input_data/Raw_source/*
+!Input_data/Raw_source/.gitkeep
+Submission_output_*/
+*.sas7bdat
+*.zip
+*.csv
+!codebook.csv
+*.html
+.Rhistory
+.RData
+.Rproj.user/
+__pycache__/

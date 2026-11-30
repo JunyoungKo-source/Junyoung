@@ -1,0 +1,8 @@
+# KNHANES 2019–2024: undiagnosed diabetes
+
+One-click reproduction from authorized annual SAS archives. Obtain HN19–HN24 ALL (SAS) ZIPs from the [KDCA KNHANES portal](https://knhanes.kdca.go.kr/) and place one per year under `Input_data/Raw_source/`. The previous sibling `data/Raw_source/` layout also works. Open `KNHANES_analysis.Rmd` in RStudio and select Run All Chunks or Knit. No Python or prepared CSV is required. Missing haven/survey packages are installed automatically. See `README.txt` for R version, execution order, expected QA and validation limitations. The original 26-column reference input was independently reproduced from the six actual SAS archives; the one-click R implementation passed the local execution on 30 November 2026. Never redistribute raw or individual-level data.
+
+
+2026-11-30 figure update: the original one-click Rmd successfully ran locally (R 4.5.1, haven 2.5.5, survey 4.5); raw-to-CSV and cohort/hemoglobin QA passed. This revision adds Figure 3 directly from the existing final spline margins (new_all_margins) and expects seven PNGs; the prior conditional-only plot remains in the output for audit, but is replaced by Figure 3 in the manuscript. No estimation code or input variables changed. The new plotting block has not been executed in R in the assistant environment; rerun locally and confirm final QA and seven PNGs.
+
+Figure numbering: the existing output named Supplementary Figure 3 (conditional-only) is retained for audit; the integrated manuscript replaces it with main Figure 3 and renumbers the previous calibration output (Supplementary Figure 4) to manuscript Supplementary Figure S3.
