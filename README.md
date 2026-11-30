@@ -1,1 +1,3 @@
-# Junyoung
+# KNHANES 2019–2024: undiagnosed diabetes
+
+One-click reproduction from authorized annual SAS archives. Obtain HN19–HN24 ALL (SAS) ZIPs from the [KDCA KNHANES portal](https://knhanes.kdca.go.kr/) and place one per year under `Input_data/Raw_source/`. The previous sibling `data/Raw_source/` layout also works. Open `02_KNHANES_analysis.Rmd` in RStudio and select Run All Chunks or Knit. No Python or prepared CSV is required. Missing haven/survey packages are installed automatically. See `README.txt` for R version, execution order, expected QA and validation limitations. The original 26-column reference input was independently reproduced from the six actual SAS archives; the new R implementation requires a local R execution. Never redistribute raw or individual-level data.
