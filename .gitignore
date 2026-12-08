@@ -1,0 +1,44 @@
+# Private inputs, generated outputs, and temporary analysis folders
+Input_data/
+Raw_source/
+data/
+Results/
+Audit/
+Publication/
+QA/
+knhanes_results_*/
+knhanes_previous_results_*/
+Submission_output_*/
+Analysis_output*/
+# Deny data files by default; allow only the dictionary at the repository root
+*.csv
+!/codebook.csv
+*.tsv
+*.sas7bdat
+*.sas7bcat
+*.xpt
+*.sav
+*.dta
+*.parquet
+*.rds
+*.RDS
+*.zip
+*.7z
+*.tar
+*.gz
+*.xlsx
+*.xls
+*.html
+*_files/
+*_cache/
+# R/RStudio artifacts and credentials
+.Rhistory
+.RData
+.Rdata
+.Ruserdata
+.Rproj.user/
+.Renviron
+.env
+.env.*
+.DS_Store
+Thumbs.db

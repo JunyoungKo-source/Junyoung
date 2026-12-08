@@ -1,0 +1,56 @@
+﻿variable_or_alias,origin,in_pooled_csv,type,source_label_ko,definition,coding_or_derivation,analysis_role
+source_file,generated provenance,yes,character,,Annual source SAS filename,hn19_all.sas7bdat through hn24_all.sas7bdat,Provenance; not a model variable
+ID,KNHANES annual ALL SAS,yes,character,개인 아이디,Survey participant identifier,Trimmed character string; uniqueness checked,Record integrity; local only
+year,KNHANES annual ALL SAS,yes,numeric,조사연도,Survey year,2019–2024,"Pooling, adjustment, periods"
+sex,KNHANES annual ALL SAS,yes,numeric,성별,Sex,1 male; 2 female,"Adjustment, subgroup and anemia definition"
+age,KNHANES annual ALL SAS,yes,numeric,만나이,Age in years,Eligible if ≥30; source upper coding retained,"Eligibility, adjustment, age groups"
+incm,KNHANES annual ALL SAS,yes,numeric,소득4분위수(개인),Individual income quartile,Source codes retained,Extracted; not primary exposure
+ho_incm,KNHANES annual ALL SAS,yes,numeric,소득4분위수(가구),Household income quartile,Source codes retained,Extracted; not primary exposure
+incm5,KNHANES annual ALL SAS,yes,numeric,소득5분위수(개인),Individual income quintile,Source codes retained,Extracted; not used as primary income variable
+ho_incm5,KNHANES annual ALL SAS,yes,numeric,소득5분위수(가구),Annual equivalized household income quintile,1 lowest to 5 highest; eligible 1–5; not recomputed,"Primary exposure, household distribution audit"
+edu,KNHANES annual ALL SAS,yes,numeric,교육수준 재분류 코드,Recoded education level,1 elementary or less; 2 middle school; 3 high school; 4 college or higher,Description and complete-case sensitivity
+educ,KNHANES annual ALL SAS,yes,numeric,교육수준: 학력,Original educational attainment,Source codes retained,Extracted; not used in model (edu used)
+HE_fst,KNHANES annual ALL SAS,yes,numeric,공복시간,Fasting duration (hours),Eligible if ≥8; missing excluded in primary cohort,Eligibility and fasting sensitivity
+HE_prg,KNHANES annual ALL SAS,yes,numeric,임신여부,Pregnancy status,0 no; 1 yes; 8 not applicable; eligible 0 or 8,Eligibility
+HE_dprg,KNHANES annual ALL SAS,yes,numeric,임신개월수,Months of pregnancy,Source codes retained,Extracted; not used for eligibility (HE_prg used)
+HE_glu,KNHANES annual ALL SAS,yes,numeric,공복혈당,Fasting plasma glucose (mg/dL),Positive ≥126; nonmissing required in primary cohort,Glycemic classification
+HE_HbA1c,KNHANES annual ALL SAS,yes,numeric,당화혈색소,Glycated hemoglobin (%),Positive ≥6.5; nonmissing required in primary cohort,Glycemic classification and conversion sensitivity
+HE_DM_HbA1c,KNHANES annual ALL SAS,yes,numeric,당뇨병 유병여부,Official diabetes classification including HbA1c,1 normal; 2 prediabetes; 3 diabetes,Cross-check against combined criterion
+DE1_dg,KNHANES annual ALL SAS,yes,numeric,당뇨병 의사진단 여부,Reported physician diagnosis of diabetes,0 no; 1 yes; other codes excluded,Diabetes and unawareness classification
+DE1_31,KNHANES annual ALL SAS,yes,numeric,당뇨병 혈당관리 치료: 인슐린 주사,Current insulin injection treatment,0 no; 1 yes; 8 not applicable; other codes excluded,Diabetes classification and skip-pattern audit
+DE1_32,KNHANES annual ALL SAS,yes,numeric,당뇨병 혈당관리 치료: 당뇨병약,Current diabetes medication treatment,0 no; 1 yes; 8 not applicable; other codes excluded,Diabetes classification and skip-pattern audit
+HE_BMI,KNHANES annual ALL SAS,yes,numeric,체질량지수,Body mass index (kg/m²),Missing permitted in primary cohort,Description and complete-case sensitivity
+sm_presnt,KNHANES annual ALL SAS,yes,numeric,현재흡연율,Current smoking indicator,Source codes retained,Extracted; not a primary adjustment variable
+wt_hs,KNHANES annual ALL SAS,yes,numeric,가구조사 가중치,Annual household survey weight,Positive valid weights; /6 for pooled household audit,Household-level distribution audit
+wt_itvex,KNHANES annual ALL SAS,yes,numeric,"건강설문,검진조사 가중치",Annual interview/examination weight,Finite positive weight; annual value retained; divide by 6 during analysis,Primary survey weight
+psu,KNHANES annual ALL SAS,yes,character,조사구번호,Primary sampling unit identifier,Trimmed character; nonmissing required,Cluster design
+kstrata,KNHANES annual ALL SAS,yes,numeric,분산추정층 통합,Survey variance estimation stratum,Nonmissing required; original strata retained,Stratification; year-by-stratum sensitivity
+HE_HB,KNHANES annual ALL SAS,yes,numeric,헤모글로빈,Hemoglobin concentration (g/dL),Missing allowed in primary analysis; excluded from hemoglobin-specific analyses,Anemia sensitivity
+ID_fam,KNHANES annual ALL SAS,no (transient),character,가구 아이디,Household identifier,Trimmed character; paired with survey year for household audit,Local household audit only; removed before pooled CSV
+eligible / ok,derived in Rmd,no (in memory),logical,,Primary cohort membership,"Age ≥30, HE_prg 0/8, fasting ≥8 h, both assays nonmissing, valid income, diagnosis/treatment, design",Domain selection
+weight_6yr / w,derived in Rmd,no (in memory),numeric,,Pooled interview/examination weight,wt_itvex / 6,Survey estimates
+cycle / period,derived in Rmd,no (in memory),factor,,Survey period,2019–2021 or 2022–2024,Period sensitivity
+income5 / q / income_q,derived in Rmd,no (in memory),factor or numeric,,Household income quintile for models,ho_incm5; categorical Q1–Q5 or ordinal 1–5,Income contrasts and trend
+sex_f,derived in Rmd,no (in memory),factor,,Sex factor,Derived from sex; reference level depends on analysis block,Model adjustment
+edu_f,derived in Rmd,no (in memory),factor,,Education factor,Derived from edu codes 1–4,Complete-case sensitivity
+yr,derived in Rmd,no (in memory),factor,,Categorical survey year,factor(year),Model adjustment
+a / age_grp,derived in Rmd,no (in memory),factor,,Age groups,"30–39, 40–49, 50–59, 60–69, ≥70",Grouped age and subgroup analysis
+a4,derived in Rmd,no (in memory),factor,,Four age groups,"30–49, 50–59, 60–69, ≥70",Direct age standardization
+doctor_dx / dx,derived in Rmd,no (in memory),logical,,Reported physician diagnosis,DE1_dg == 1,Diabetes definition
+treated / tr,derived in Rmd,no (in memory),logical,,Current diabetes treatment,DE1_31 == 1 or DE1_32 == 1,Diabetes definition
+u,derived in Rmd,no (in memory),binary,,No reported physician diagnosis,"DE1_dg == 0; 1 yes, 0 no",Unawareness flag
+fp,derived in Rmd,no (in memory),logical,,FPG positive,HE_glu ≥126 mg/dL,Test-positive flag
+hb,derived in Rmd,no (in memory),logical,,HbA1c positive,HE_HbA1c ≥6.5%,Test-positive flag
+hbc,derived in Rmd,no (in memory),logical,,Converted HbA1c positive,"For year ≥2022, 1.034 × HE_HbA1c − 0.0448 ≥6.5; otherwise original threshold",Conversion sensitivity only
+dm_fpg / FPG,derived in Rmd,no (in memory),logical,,FPG-defined diabetes,fp OR diagnosis OR treatment,Conditional domain and prevalence
+dm_hba1c / HbA1c,derived in Rmd,no (in memory),logical,,HbA1c-defined diabetes,hb OR diagnosis OR treatment,Conditional domain and prevalence
+dm_combined / Combined,derived in Rmd,no (in memory),logical,,Either-test-defined diabetes,fp OR hb OR diagnosis OR treatment,Conditional domain and prevalence
+Intersection,derived in Rmd,no (in memory),logical,,Dual-positive-defined diabetes,(fp AND hb) OR diagnosis OR treatment,Sensitivity definition
+unaware_fpg / unaware_hba1c / unaware_combined,derived in Rmd,no (in memory),binary or NA,,Conditional unawareness,No reported diagnosis within corresponding diabetes domain; NA outside,Conditional outcomes
+y (Population),derived in Rmd,no (in memory),binary,,Undiagnosed burden,"No reported diagnosis AND corresponding lab positivity, in all eligible adults",Population outcome
+lab_pattern / pattern,derived in Rmd,no (in memory),categorical,,Positive-test pattern,FPG only; HbA1c only; Both; Neither,Discordance profiles among undiagnosed
+anemia,derived in Rmd,no (in memory),logical or NA,,Operational anemia,"HE_HB <13 for men, <12 for women; NA if missing",Hemoglobin sensitivity; age 30–65 restriction also evaluated
+h / j,derived in Rmd,no (in memory),factor,,Design stratum and unique cluster,"h=factor(kstrata); j=interaction(h,psu)",Design covariance
+age_scaled,derived in Rmd,no (in memory),numeric,,Scaled age,(age − 30)/10 in final and additional models,Linear and spline basis
+age_nl1 / age_nl2; nl4_1 / nl4_2,derived in Rmd,no (in memory),numeric,,Four-knot restricted cubic spline basis,"Knots 30,49,64,80 years; nonlinear basis constructed in Rmd",Final age specification
+nl5_1 / nl5_2 / nl5_3,derived in Rmd,no (in memory),numeric,,Five-knot restricted cubic spline basis,"Knots 30,42,55,68,80 years",Additional age sensitivity

@@ -1,0 +1,2050 @@
+---
+title: "KNHANES 2019–2024: Reproducible analysis"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+
+## Analysis
+
+```{r run_entire_analysis, message=TRUE, warning=TRUE, error=FALSE, cache=FALSE, echo=FALSE}
+# ONE-CLICK RAW-TO-RESULTS: locate annual SAS, build pooled CSV
+.valid_path <- function(x) is.character(x) && length(x)==1L && !is.na(x) && nzchar(x)
+.is_file <- function(x) file.exists(x) & !is.na(file.info(x)$isdir) & !file.info(x)$isdir
+.normal_path <- function(x) normalizePath(x,winslash="/",mustWork=TRUE)
+# Knit uses the document location. Run All Chunks uses the RStudio editor location.
+roots <- c(file.path(getwd(),"Code"),getwd())
+if(requireNamespace("rstudioapi",quietly=TRUE)&&rstudioapi::isAvailable()) {
+ f <- tryCatch(rstudioapi::getSourceEditorContext()$path,error=function(e) "")
+ if(.valid_path(f)&&.is_file(f)) roots <- c(dirname(.normal_path(f)),roots)
+}
+if(requireNamespace("knitr",quietly=TRUE)) {
+ f <- tryCatch(knitr::current_input(dir=TRUE),error=function(e) "")
+ if(.valid_path(f)&&.is_file(f)) roots <- c(dirname(.normal_path(f)),roots)
+}
+roots <- unique(vapply(roots[dir.exists(roots)],.normal_path,character(1),USE.NAMES=FALSE))
+# Prefer a directory containing this analysis file if no editor context is available.
+if(!length(roots)) stop("Code folder not found.",call.=FALSE)
+project_dir <- roots[1L]
+input_dir <- file.path(project_dir,"Input_data")
+input <- file.path(input_dir,"KNHANES_2019_2024_project_input.csv")
+dir.create(input_dir,recursive=TRUE,showWarnings=FALSE)
+if(requireNamespace("knitr",quietly=TRUE)) knitr::opts_knit$set(root.dir=project_dir)
+
+# Supported layouts: Code/Input_data/Raw_source (preferred), old data/Raw_source,
+# Raw_source beside the Rmd, and annual archives directly beside the Rmd or Input_data.
+parent_dir <- dirname(project_dir)
+raw_roots <- c(file.path(input_dir,"Raw_source"),file.path(project_dir,"Raw_source"),
+               file.path(project_dir,"data","Raw_source"),file.path(parent_dir,"data","Raw_source"),
+               file.path(parent_dir,"Input_data","Raw_source"),file.path(parent_dir,"Raw_source"))
+raw_roots <- unique(vapply(raw_roots[dir.exists(raw_roots)],.normal_path,character(1),USE.NAMES=FALSE))
+source_lists <- lapply(raw_roots,function(p) list.files(p,full.names=TRUE,recursive=TRUE,ignore.case=TRUE))
+source_lists <- c(source_lists,list(list.files(input_dir,full.names=TRUE),list.files(project_dir,full.names=TRUE)))
+.pick_source <- function(y) {
+ stem <- sprintf("hn%02d_all",y%%100)
+ for (lst in source_lists) {
+   z <- lst[.is_file(lst)]
+   # Accept official ZIP name and Windows duplicate suffixes (e.g., (1)).
+   zz <- z[grepl(paste0("^",stem,".*[.]zip$"),basename(z),ignore.case=TRUE)]
+   ss <- z[grepl(paste0("^",stem,"[.]sas7bdat$"),basename(z),ignore.case=TRUE)]
+   hits <- if(length(zz)) zz else ss
+   if(length(hits)>1L) stop(sprintf("%d: multiple ALL SAS files found. Keep one per year in the same source folder: %s",y,paste(basename(hits),collapse=", ")),call.=FALSE)
+   if(length(hits)==1L) return(.normal_path(hits))
+ }
+ NA_character_
+}
+.raw_paths <- vapply(2019:2024,.pick_source,character(1))
+if(anyNA(.raw_paths)) stop(paste0("Missing annual ALL SAS file(s): ",paste((2019:2024)[is.na(.raw_paths)],collapse=", "),
+ ". Put HN19–HN24 ALL SAS ZIPs (one per year) in Input_data/Raw_source/ beside this Rmd. No pooled CSV or Python is needed.\nExpected folder: ",file.path(input_dir,"Raw_source")),call.=FALSE)
+# Auto-install only missing analysis dependencies. Internet is needed on first install.
+for(pkg in c("haven","survey")) {
+ if(!requireNamespace(pkg,quietly=TRUE)) install.packages(pkg,repos="https://cloud.r-project.org")
+ if(!requireNamespace(pkg,quietly=TRUE)) stop("Install R package: ",pkg,call.=FALSE)
+}
+.raw_fields <- c("ID","year","sex","age","incm","ho_incm","incm5","ho_incm5","edu","educ",
+ "HE_fst","HE_prg","HE_dprg","HE_glu","HE_HbA1c","HE_DM_HbA1c","DE1_dg","DE1_31","DE1_32",
+ "HE_BMI","sm_presnt","wt_hs","wt_itvex","psu","kstrata","HE_HB","ID_fam")
+.expected_n <- c(8110L,7359L,7090L,6265L,6929L,6997L)
+.read_annual <- function(path,y,n) {
+ stem <- sprintf("hn%02d_all",y%%100)
+ if(grepl("[.]zip$",path,ignore.case=TRUE)) {
+   td <- tempfile("knhanes_sas_"); dir.create(td); on.exit(unlink(td,recursive=TRUE),add=TRUE)
+   members <- unzip(path,list=TRUE)$Name
+   hit <- members[grepl(paste0("^",stem,"[.]sas7bdat$"),basename(members),ignore.case=TRUE)]
+   if(length(hit)!=1L || grepl("(^[/\\\\]|^[A-Za-z]:|[.][.])",hit)) stop("Invalid ALL SAS archive: ",basename(path),call.=FALSE)
+   extracted <- unzip(path,files=hit,exdir=td)
+   if(length(extracted)!=1L || !.is_file(extracted)) stop("SAS extraction failed: ",y,call.=FALSE)
+   path <- extracted
+ }
+ z <- haven::read_sas(path)
+ ix <- match(tolower(.raw_fields),tolower(names(z)))
+ if(anyNA(ix)) stop(y,": missing SAS field(s): ",paste(.raw_fields[is.na(ix)],collapse=", "),call.=FALSE)
+ d <- as.data.frame(z[,ix]); names(d) <- .raw_fields
+ for(nm in names(d)) {
+   if(nm %in% c("ID","psu","ID_fam")) {
+     d[[nm]] <- trimws(as.character(d[[nm]])); d[[nm]][!is.na(d[[nm]]) & !nzchar(d[[nm]])] <- NA_character_
+   } else d[[nm]] <- as.numeric(d[[nm]])
+ }
+ stopifnot(nrow(d)==n,all(d$year==y),!anyNA(d$ID),!anyDuplicated(d$ID))
+ d <- data.frame(source_file=rep(paste0(stem,".sas7bdat"),nrow(d)),d,check.names=FALSE,stringsAsFactors=FALSE)
+ message("Loaded ",y,": ",nrow(d)," records")
+ d
+}
+# Always rebuild from original sources; a stale CSV cannot silently replace the input.
+.annual <- Map(.read_annual,.raw_paths,2019:2024,.expected_n)
+.pooled <- do.call(rbind,.annual); rownames(.pooled) <- NULL
+stopifnot(nrow(.pooled)==42750L,!anyDuplicated(.pooled$ID))
+# Retain household key locally for the existing household-level QA, but exclude it from the input CSV.
+.audit_raw <- .pooled[,c("ID","ID_fam","year","ho_incm5","wt_hs","wt_itvex","kstrata","psu")]
+.pooled$ID_fam <- NULL
+stopifnot(ncol(.pooled)==27L)
+# Validate exact cohort steps, test patterns and hemoglobin before writing the CSV.
+.qkeep <- with(.pooled,list(age>=30,HE_prg %in% c(0,8),HE_fst>=8,!is.na(HE_glu),!is.na(HE_HbA1c),
+  ho_incm5 %in% 1:5,DE1_dg %in% c(0,1)&DE1_31 %in% c(0,1,8)&DE1_32 %in% c(0,1,8),
+  is.finite(wt_itvex)&wt_itvex>0&!is.na(psu)&!is.na(kstrata)))
+.qn <- c(42750L,31642L,30916L,29077L,29075L,29047L,28935L,28928L,28928L)
+.qmask <- rep(TRUE,nrow(.pooled)); .qcounts <- nrow(.pooled)
+for(m in .qkeep) { .qmask <- .qmask & !is.na(m) & m; .qcounts <- c(.qcounts,sum(.qmask)) }
+stopifnot(all(.qcounts==.qn))
+.qd <- .pooled[.qmask,]; .u <- .qd$DE1_dg==0; .f <- .qd$HE_glu>=126; .h <- .qd$HE_HbA1c>=6.5
+stopifnot(all(c(sum(.u&.f&!.h),sum(.u&.h&!.f),sum(.u&.f&.h))==c(318,469,563)),
+ sum(!is.na(.qd$HE_HB))==28921L,sum(.qd$HE_HB<ifelse(.qd$sex==1,13,12),na.rm=TRUE)==3356L)
+# Write to a temporary file, verify a full read-back, then replace the local CSV.
+.tmp_csv <- tempfile("knhanes_input_",tmpdir=input_dir,fileext=".csv")
+write.csv(.pooled,.tmp_csv,row.names=FALSE,na="",fileEncoding="UTF-8")
+.roundtrip <- read.csv(.tmp_csv,fileEncoding="UTF-8",stringsAsFactors=FALSE,check.names=FALSE,
+ colClasses=c(source_file="character",ID="character",psu="character"))
+stopifnot(identical(names(.pooled),names(.roundtrip)),
+ isTRUE(all.equal(.pooled,.roundtrip,check.attributes=FALSE,tolerance=1e-12)))
+if(!file.copy(.tmp_csv,input,overwrite=TRUE)) stop("Cannot write pooled CSV. Close it in Excel and retry: ",input,call.=FALSE)
+unlink(.tmp_csv)
+raw_manifest <- data.frame(year=2019:2024,rows=.expected_n,source=basename(.raw_paths),md5=unname(tools::md5sum(.raw_paths)))
+preparation_status <- c("PASS: raw-to-CSV roundtrip and cohort/hemoglobin checks",
+ "42,750 rows x 27 columns; cohort 28,928; FPG-only/HbA1c-only/both: 318/469/563; Hb measured 28,921; anemia 3,356.",
+ "Annual weights unchanged; division by 6 occurs in the analysis only.")
+message("Generated input: ",input)
+rm(.annual,.pooled,.roundtrip,.qd,.qkeep,.qmask,.u,.f,.h)
+# Stage results in a temporary directory; replace Results only after verification.
+final_output <- file.path(project_dir,'Results')
+out <- tempfile('knhanes_results_',tmpdir=project_dir)
+stopifnot(dir.create(out,recursive=TRUE))
+main <- out
+qa_log <- character()
+record_qa <- function(label, x) {
+  qa_log <<- c(qa_log, '', paste0('## ',label), capture.output(print(x)))
+  invisible(NULL)
+}
+
+# 패키지 설치 및 불러오기
+
+library(survey)
+
+options(stringsAsFactors = FALSE)
+options(survey.lonely.psu = "adjust", contrasts = c("contr.treatment", "contr.poly"))
+
+
+# 데이터 불러오기
+
+data <- read.csv(
+  input,
+  fileEncoding = "UTF-8",
+  stringsAsFactors = FALSE,
+  check.names = FALSE,
+  colClasses = c(source_file="character", ID="character", psu="character")
+)
+
+stopifnot("HE_HB" %in% names(data), ncol(data)==27L)
+cat("원자료 크기:\n")
+print(dim(data))
+# Individual-level previews intentionally omitted.
+stopifnot(nrow(data) == 42750L, !anyDuplicated(data$ID),
+          setequal(unique(data$year), 2019:2024))
+
+
+# 필요한 변수 존재 여부 확인
+
+required_vars <- c(
+  "ID", "year", "sex", "age",
+  "ho_incm5", "edu",
+  "HE_fst", "HE_prg",
+  "HE_glu", "HE_HbA1c", "HE_DM_HbA1c",
+  "DE1_dg", "DE1_31", "DE1_32",
+  "HE_BMI",
+  "wt_itvex", "psu", "kstrata"
+)
+
+missing_vars <- setdiff(required_vars, names(data))
+
+if (length(missing_vars) > 0) {
+  stop(
+    "필수 변수가 없습니다: ",
+    paste(missing_vars, collapse = ", ")
+  )
+} else {
+  cat("\n필수 변수 모두 확인됨.\n")
+}
+
+
+# 분석대상자 선정
+
+flow <- data.frame(
+  단계 = character(),
+  남은인원 = integer(),
+  이전단계제외인원 = integer()
+)
+
+# 전체
+keep <- rep(TRUE, nrow(data))
+prev_n <- sum(keep)
+
+flow <- rbind(
+  flow,
+  data.frame(
+    단계 = "전체 2019-2024 통합자료",
+    남은인원 = prev_n,
+    이전단계제외인원 = 0
+  )
+)
+
+# 30세 이상
+keep <- keep & !is.na(data$age) & data$age >= 30
+
+current_n <- sum(keep)
+
+flow <- rbind(
+  flow,
+  data.frame(
+    단계 = "만 30세 이상",
+    남은인원 = current_n,
+    이전단계제외인원 = prev_n - current_n
+  )
+)
+
+prev_n <- current_n
+
+
+# 비임신자
+# HE_prg: 0=아니오, 1=예, 8=비해당(남자)
+
+keep <- keep &
+  !is.na(data$HE_prg) &
+  data$HE_prg %in% c(0, 8)
+
+current_n <- sum(keep)
+
+flow <- rbind(
+  flow,
+  data.frame(
+    단계 = "비임신자(남성 포함)",
+    남은인원 = current_n,
+    이전단계제외인원 = prev_n - current_n
+  )
+)
+
+prev_n <- current_n
+
+
+# 8시간 이상 공복
+
+keep <- keep &
+  !is.na(data$HE_fst) &
+  data$HE_fst >= 8
+
+current_n <- sum(keep)
+
+flow <- rbind(
+  flow,
+  data.frame(
+    단계 = "8시간 이상 공복",
+    남은인원 = current_n,
+    이전단계제외인원 = prev_n - current_n
+  )
+)
+
+prev_n <- current_n
+
+
+# FPG 측정
+
+keep <- keep & !is.na(data$HE_glu)
+
+current_n <- sum(keep)
+
+flow <- rbind(
+  flow,
+  data.frame(
+    단계 = "공복혈당(FPG) 측정값 있음",
+    남은인원 = current_n,
+    이전단계제외인원 = prev_n - current_n
+  )
+)
+
+prev_n <- current_n
+
+
+# HbA1c 측정
+
+keep <- keep & !is.na(data$HE_HbA1c)
+
+current_n <- sum(keep)
+
+flow <- rbind(
+  flow,
+  data.frame(
+    단계 = "HbA1c 측정값 있음",
+    남은인원 = current_n,
+    이전단계제외인원 = prev_n - current_n
+  )
+)
+
+prev_n <- current_n
+
+
+# 가구소득 5분위
+
+keep <- keep &
+  !is.na(data$ho_incm5) &
+  data$ho_incm5 %in% 1:5
+
+current_n <- sum(keep)
+
+flow <- rbind(
+  flow,
+  data.frame(
+    단계 = "가구소득 5분위 유효",
+    남은인원 = current_n,
+    이전단계제외인원 = prev_n - current_n
+  )
+)
+
+prev_n <- current_n
+
+
+# 당뇨 진단 및 치료 변수
+# DE1_dg: 0=없음, 1=있음
+# DE1_31: 인슐린 주사
+# DE1_32: 당뇨병약
+# 0=아니오, 1=예, 8=비해당
+
+keep <- keep &
+  !is.na(data$DE1_dg) &
+  data$DE1_dg %in% c(0, 1) &
+  !is.na(data$DE1_31) &
+  data$DE1_31 %in% c(0, 1, 8) &
+  !is.na(data$DE1_32) &
+  data$DE1_32 %in% c(0, 1, 8)
+
+current_n <- sum(keep)
+
+flow <- rbind(
+  flow,
+  data.frame(
+    단계 = "당뇨 진단·치료 변수 유효",
+    남은인원 = current_n,
+    이전단계제외인원 = prev_n - current_n
+  )
+)
+
+prev_n <- current_n
+
+
+# 복합표본 관련 변수
+
+keep <- keep &
+  !is.na(data$wt_itvex) &
+  data$wt_itvex > 0 &
+  !is.na(data$psu) &
+  !is.na(data$kstrata)
+
+current_n <- sum(keep)
+
+flow <- rbind(
+  flow,
+  data.frame(
+    단계 = "복합표본 변수 유효(최종)",
+    남은인원 = current_n,
+    이전단계제외인원 = prev_n - current_n
+  )
+)
+
+
+# 최종 cohort 생성
+
+cohort <- data[keep, ]
+
+
+cat("\n==============================\n")
+cat("분석대상자 선정 결과\n")
+cat("==============================\n")
+
+print(flow)
+
+cat("\n최종 분석대상자 수:", nrow(cohort), "명\n")
+
+
+# 분석용 변수 생성
+
+# 2019-2024 6개 연도 통합 가중치
+cohort$weight_6yr <- cohort$wt_itvex / 6
+
+
+# 조사기수
+
+cohort$cycle <- ifelse(
+  cohort$year <= 2021,
+  "2019-2021",
+  "2022-2024"
+)
+
+
+# 소득 5분위
+
+cohort$income5 <- factor(
+  cohort$ho_incm5,
+  levels = 1:5,
+  labels = c(
+    "하",
+    "중하",
+    "중",
+    "중상",
+    "상"
+  ),
+  ordered = TRUE
+)
+
+
+# 성별
+
+cohort$sex_f <- factor(
+  cohort$sex,
+  levels = c(1, 2),
+  labels = c("남자", "여자")
+)
+
+
+# 교육수준
+
+cohort$edu_f <- factor(
+  cohort$edu,
+  levels = 1:4,
+  labels = c(
+    "초졸이하",
+    "중졸",
+    "고졸",
+    "대졸이상"
+  ),
+  ordered = TRUE
+)
+
+
+# 당뇨병 정의
+
+# 의사진단 여부
+
+cohort$doctor_dx <- cohort$DE1_dg == 1
+
+
+# 현재 치료 여부
+# 인슐린 또는 당뇨병약
+
+cohort$treated <- (
+  cohort$DE1_31 == 1 |
+  cohort$DE1_32 == 1
+)
+
+
+# FPG 기준 당뇨병
+
+cohort$dm_fpg <- (
+  cohort$HE_glu >= 126 |
+  cohort$doctor_dx |
+  cohort$treated
+)
+
+
+# HbA1c 기준 당뇨병
+
+cohort$dm_hba1c <- (
+  cohort$HE_HbA1c >= 6.5 |
+  cohort$doctor_dx |
+  cohort$treated
+)
+
+
+# 통합 기준
+
+cohort$dm_combined <- (
+  cohort$HE_glu >= 126 |
+  cohort$HE_HbA1c >= 6.5 |
+  cohort$doctor_dx |
+  cohort$treated
+)
+
+
+# 미인지 당뇨 정의
+
+# 각 진단기준에서 당뇨병에 해당하는 사람 중
+# 의사진단을 받지 않은 경우 = 미인지
+
+
+cohort$unaware_fpg <- ifelse(
+  cohort$dm_fpg,
+  as.integer(cohort$DE1_dg == 0),
+  NA
+)
+
+
+cohort$unaware_hba1c <- ifelse(
+  cohort$dm_hba1c,
+  as.integer(cohort$DE1_dg == 0),
+  NA
+)
+
+
+cohort$unaware_combined <- ifelse(
+  cohort$dm_combined,
+  as.integer(cohort$DE1_dg == 0),
+  NA
+)
+
+
+# FPG / HbA1c 검사 불일치 패턴
+
+cohort$lab_pattern <- ifelse(
+  cohort$HE_glu >= 126 &
+    cohort$HE_HbA1c >= 6.5,
+
+  "Both",
+
+  ifelse(
+    cohort$HE_glu >= 126 &
+      cohort$HE_HbA1c < 6.5,
+
+    "FPG_only",
+
+    ifelse(
+      cohort$HE_glu < 126 &
+        cohort$HE_HbA1c >= 6.5,
+
+      "HbA1c_only",
+
+      "Neither"
+    )
+  )
+)
+
+
+# KNHANES 공식 당뇨 변수와 교차검증
+
+# HE_DM_HbA1c
+# 1 = 정상
+# 2 = 당뇨병 전단계
+# 3 = 당뇨병
+
+official_dm <- cohort$HE_DM_HbA1c == 3
+
+valid_official <- !is.na(cohort$HE_DM_HbA1c)
+
+
+agreement_table <- table(
+  재구성당뇨 = cohort$dm_combined[valid_official],
+  공식_HE_DM_HbA1c = cohort$HE_DM_HbA1c[valid_official]
+)
+
+
+mismatch <- sum(
+  cohort$dm_combined[valid_official] !=
+    official_dm[valid_official],
+  na.rm = TRUE
+)
+
+
+cat("\n==============================\n")
+cat("공식 당뇨 변수 교차검증\n")
+cat("==============================\n")
+
+print(agreement_table)
+
+cat("\n불일치 건수:", mismatch, "\n")
+
+
+if (mismatch > 0) {
+  stop(
+    "재구성 당뇨 정의와 공식 HE_DM_HbA1c가 ",
+    mismatch,
+    "건 불일치합니다."
+  )
+}
+
+
+# 기본 결과 확인
+
+cat("\n==============================\n")
+cat("진단기준별 당뇨 환자 수\n")
+cat("==============================\n")
+
+cat(
+  "FPG 기준:",
+  sum(cohort$dm_fpg),
+  "\n"
+)
+
+cat(
+  "HbA1c 기준:",
+  sum(cohort$dm_hba1c),
+  "\n"
+)
+
+cat(
+  "통합 기준:",
+  sum(cohort$dm_combined),
+  "\n"
+)
+
+
+cat("\n==============================\n")
+cat("진단기준별 미인지 당뇨 환자 수\n")
+cat("==============================\n")
+
+cat(
+  "FPG 기준:",
+  sum(
+    cohort$unaware_fpg,
+    na.rm = TRUE
+  ),
+  "\n"
+)
+
+cat(
+  "HbA1c 기준:",
+  sum(
+    cohort$unaware_hba1c,
+    na.rm = TRUE
+  ),
+  "\n"
+)
+
+cat(
+  "통합 기준:",
+  sum(
+    cohort$unaware_combined,
+    na.rm = TRUE
+  ),
+  "\n"
+)
+
+
+cat("\n==============================\n")
+cat("FPG / HbA1c 검사 불일치 패턴\n")
+cat("==============================\n")
+
+print(
+  table(cohort$lab_pattern)
+)
+
+
+cat("\n==============================\n")
+cat("연도별 최종 분석대상자\n")
+cat("==============================\n")
+
+print(
+  table(cohort$year)
+)
+
+
+
+x <- data
+x$eligible <- keep
+x$weight_6yr <- x$wt_itvex / 6
+x$woman <- ifelse(x$sex %in% c(1, 2), as.integer(x$sex == 2), NA_real_)
+x$recent_period <- ifelse(x$year %in% 2019:2024, as.integer(x$year >= 2022), NA_real_)
+x$edu_valid <- x$edu %in% 1:4
+for (i in 1:4) x[[paste0("edu_", i)]] <- ifelse(x$edu_valid, as.integer(x$edu == i), NA_real_)
+x$dm_combined <- (x$HE_glu >= 126 | x$HE_HbA1c >= 6.5 |
+                  x$DE1_dg == 1 | x$DE1_31 == 1 | x$DE1_32 == 1)
+x$unaware_combined <- ifelse(x$dm_combined, as.integer(x$DE1_dg == 0), NA_real_)
+x$dm_indicator <- as.numeric(x$dm_combined)
+
+# All valid survey respondents are retained when building the design;
+# the final analytic cohort is then defined as a survey domain.
+design_ok <- !is.na(x$wt_itvex) & x$wt_itvex > 0 & !is.na(x$psu) & !is.na(x$kstrata)
+des_full <- svydesign(ids = ~psu, strata = ~kstrata, weights = ~weight_6yr,
+                      data = x[design_ok, ], nest = TRUE)
+des <- subset(des_full, eligible)
+table1_cohort <- x[keep, , drop = FALSE]
+if (nrow(des$variables) != nrow(table1_cohort)) stop("Domain 수가 분석 코호트와 다릅니다")
+
+# -- B. Audit tables: missingness + coding --
+miss_vars <- c("age", "sex", "year", "ho_incm5", "edu", "HE_BMI", "HE_glu", "HE_HbA1c", "DE1_dg", "DE1_31", "DE1_32")
+missing_table <- data.frame(variable = miss_vars, n_missing = vapply(miss_vars, function(v) {
+  if (v == "edu") sum(!table1_cohort$edu %in% 1:4) else sum(is.na(table1_cohort[[v]]))
+}, integer(1)))
+missing_table$pct_missing <- round(100 * missing_table$n_missing / nrow(table1_cohort), 2)
+
+coding_check <- data.frame(variable = c("sex", "HE_prg", "ho_incm5", "edu", "DE1_dg", "DE1_31", "DE1_32"),
+  definition = c("1 남자; 2 여자", "0 비임신; 1 임신; 8 남성 비해당", "1 하 ~ 5 상", "1 초졸이하; 2 중졸; 3 고졸; 4 대졸이상",
+                 "0 의사진단 없음; 1 있음", "0 인슐린 없음; 1 있음; 8 비해당", "0 당뇨약 없음; 1 있음; 8 비해당"))
+
+# -- C. Descriptive point estimates: weighted mean (weighted SD), n (weighted %) --
+# Weighted SD is a descriptive population dispersion statistic, NOT an SE.
+wavg <- function(d, v) as.numeric(coef(svymean(as.formula(paste0("~", v)), d, na.rm = TRUE))[1])
+mean_sd <- function(d, v) {
+  mu <- wavg(d, v)
+  m2 <- wavg(d, paste0("I(", v, "^2)"))
+  sprintf("%.1f (%.1f)", mu, sqrt(max(0, m2 - mu^2)))
+}
+count_pct <- function(d, rows, ind_var) {
+  nn <- sum(rows, na.rm = TRUE)
+  pct <- wavg(d, ind_var) * 100
+  sprintf("%s (%.1f)", format(nn, big.mark=",", scientific=FALSE, trim=TRUE), pct)
+}
+num <- function(n) format(as.integer(n), big.mark=",", scientific=FALSE, trim=TRUE)
+all_total_weight <- sum(table1_cohort$weight_6yr)
+
+summary_col <- function(q = NULL) {
+  d <- if (is.null(q)) des else subset(des, ho_incm5 == q)
+  a <- d$variables
+  edu_d <- subset(d, edu_valid)
+  edu_a <- edu_d$variables
+  dm_d <- subset(d, dm_combined == TRUE)
+  dm_a <- dm_d$variables
+  c(
+    "표본수, n" = num(nrow(a)),
+    "가중 표본구성비, %" = sprintf("%.1f", sum(a$weight_6yr) / all_total_weight * 100),
+    "연령, 세; 가중평균 (SD)" = mean_sd(d, "age"),
+    "여성, n (가중 %)" = count_pct(d, a$woman == 1, "woman"),
+    "교육수준 유효응답, n" = num(nrow(edu_a)),
+    "  초졸 이하, n (가중 %)" = count_pct(edu_d, edu_a$edu == 1, "edu_1"),
+    "  중졸, n (가중 %)" = count_pct(edu_d, edu_a$edu == 2, "edu_2"),
+    "  고졸, n (가중 %)" = count_pct(edu_d, edu_a$edu == 3, "edu_3"),
+    "  대졸 이상, n (가중 %)" = count_pct(edu_d, edu_a$edu == 4, "edu_4"),
+    "교육수준 결측, n" = num(sum(!a$edu_valid)),
+    "BMI 유효응답, n" = num(sum(!is.na(a$HE_BMI))),
+    "BMI, kg/m²; 가중평균 (SD)" = mean_sd(d, "HE_BMI"),
+    "공복혈당, mg/dL; 가중평균 (SD)" = mean_sd(d, "HE_glu"),
+    "HbA1c, %; 가중평균 (SD)" = mean_sd(d, "HE_HbA1c"),
+    "2022–2024년 조사, n (가중 %)" = count_pct(d, a$recent_period == 1, "recent_period"),
+    "통합기준 당뇨병, n (가중 %)" = count_pct(d, a$dm_combined == TRUE, "dm_indicator"),
+    "통합기준 당뇨병 중 미인지, n (가중 %)" = count_pct(dm_d, dm_a$unaware_combined == 1, "unaware_combined")
+  )
+}
+
+s1 <- summary_col(NULL)
+table1 <- data.frame(Characteristics = names(s1), Overall = unname(s1), check.names = FALSE)
+for (q in 1:5) table1[[paste0("Q", q)]] <- unname(summary_col(q))
+
+print(table1, row.names=FALSE)
+supp_cohort <- cohort
+supp_required <- c(
+  "age", "ho_incm5",
+  "dm_fpg", "unaware_fpg", "dm_hba1c", "unaware_hba1c",
+  "dm_combined", "unaware_combined"
+)
+supp_missing <- setdiff(supp_required, names(supp_cohort))
+if (length(supp_missing) > 0L) {
+  stop("Table 12 생성에 필요한 변수가 없습니다: ",
+       paste(supp_missing, collapse = ", "))
+}
+if (nrow(supp_cohort) != 28928L) {
+  stop("분석대상자 수가 28,928명과 다릅니다: ",
+       nrow(supp_cohort))
+}
+if (anyNA(supp_cohort$age) || anyNA(supp_cohort$ho_incm5) ||
+    !all(supp_cohort$ho_incm5 %in% 1:5) ||
+    !all(supp_cohort$age >= 30)) {
+  stop("연령 또는 가구소득분위 값이 분석조건과 일치하지 않습니다.")
+}
+
+# bool TRUE와 숫자 1 모두 미인지·유병 해당자로 집계;
+# 미인지 변수가 NA인 비유병자는 집계에서 제외합니다.
+supp_n_yes <- function(x) sum(x == 1, na.rm = TRUE)
+supp_age_lower <- c(30, 40, 50, 60, 70)
+supp_age_upper <- c(40, 50, 60, 70, Inf)
+supp_age_labels <- c("30–39세", "40–49세", "50–59세", "60–69세", "70세 이상")
+
+supp12_parts <- vector("list", 25L)
+supp_idx <- 1L
+for (q in 1:5) {
+  for (j in seq_along(supp_age_labels)) {
+    ss <- supp_cohort[
+      supp_cohort$ho_incm5 == q &
+        supp_cohort$age >= supp_age_lower[j] &
+        supp_cohort$age < supp_age_upper[j],
+      , drop = FALSE
+    ]
+    supp12_parts[[supp_idx]] <- data.frame(
+      가구소득분위 = paste0("Q", q),
+      연령군 = supp_age_labels[j],
+      전체_대상자_n = nrow(ss),
+      FPG_유병자_n = supp_n_yes(ss$dm_fpg),
+      FPG_미인지자_n = supp_n_yes(ss$unaware_fpg),
+      HbA1c_유병자_n = supp_n_yes(ss$dm_hba1c),
+      HbA1c_미인지자_n = supp_n_yes(ss$unaware_hba1c),
+      통합_유병자_n = supp_n_yes(ss$dm_combined),
+      통합_미인지자_n = supp_n_yes(ss$unaware_combined),
+      check.names = FALSE, stringsAsFactors = FALSE
+    )
+    supp_idx <- supp_idx + 1L
+  }
+}
+supp12_detail <- do.call(rbind, supp12_parts)
+rownames(supp12_detail) <- NULL
+
+supp_expected <- c(28928, 4712, 881, 4863, 1032, 5181, 1350)
+supp_actual <- as.numeric(colSums(supp12_detail[, 3:9, drop = FALSE]))
+if (!isTRUE(all.equal(supp_actual, supp_expected, check.attributes = FALSE))) {
+  stop("Table 12 합계가 Table 1·2와 다릅니다.\n실제: ",
+       paste(supp_actual, collapse = ", "), "\n기대: ",
+       paste(supp_expected, collapse = ", "))
+}
+
+supp_first <- as.numeric(unlist(supp12_detail[1, 3:9], use.names = FALSE))
+if (!identical(supp_first, as.numeric(c(128, 8, 3, 8, 3, 9, 4)))) {
+  stop("Table 12 Q1·30–39세 결과가 검증값과 다릅니다.")
+}
+
+
+
+supp13_bounds <- data.frame(
+  조사연도 = 2019:2024,
+  Q1_Q2_경계금액 = c(81.32, 82.50, 81.68, 91.92, 102.18, 103.94),
+  Q2_Q3_경계금액 = c(162.96, 166.88, 162.50, 188.09, 208.33, 212.13),
+  Q3_Q4_경계금액 = c(240.56, 250.00, 250.43, 285.00, 300.00, 317.54),
+  Q4_Q5_경계금액 = c(350.00, 369.17, 375.00, 423.39, 446.18, 471.40)
+)
+if (!all(apply(supp13_bounds[, 2:5], 1, function(x) all(diff(x) > 0)))) {
+  stop("Table 13 기준금액이 올바른 오름차순이 아닙니다.")
+}
+
+supp13 <- data.frame(
+  조사연도 = supp13_bounds$조사연도,
+  Q1_하_만원월 = sprintf("%.2f 이하", supp13_bounds$Q1_Q2_경계금액),
+  Q2_중하_만원월 = sprintf("%.2f 초과 ~ %.2f 이하",
+                          supp13_bounds$Q1_Q2_경계금액,
+                          supp13_bounds$Q2_Q3_경계금액),
+  Q3_중_만원월 = sprintf("%.2f 초과 ~ %.2f 이하",
+                        supp13_bounds$Q2_Q3_경계금액,
+                        supp13_bounds$Q3_Q4_경계금액),
+  Q4_중상_만원월 = sprintf("%.2f 초과 ~ %.2f 이하",
+                          supp13_bounds$Q3_Q4_경계금액,
+                          supp13_bounds$Q4_Q5_경계금액),
+  Q5_상_만원월 = sprintf("%.2f 초과", supp13_bounds$Q4_Q5_경계금액),
+  Q1_Q2_경계금액 = supp13_bounds$Q1_Q2_경계금액,
+  Q2_Q3_경계금액 = supp13_bounds$Q2_Q3_경계금액,
+  Q3_Q4_경계금액 = supp13_bounds$Q3_Q4_경계금액,
+  Q4_Q5_경계금액 = supp13_bounds$Q4_Q5_경계금액,
+  공식문헌 = ifelse(
+    supp13_bounds$조사연도 <= 2021,
+    "질병관리청 제8기 원시자료 이용지침서 (2026-02 개정) p.86",
+    "질병관리청 제9기 원시자료 이용지침서 (2026-07 개정) p.96"
+  ),
+  check.names = FALSE, stringsAsFactors = FALSE
+)
+
+
+stopifnot(nrow(cohort) == 28928L, !anyNA(keep))
+raw <- data
+valid <- with(raw, !is.na(wt_itvex) & wt_itvex > 0 & !is.na(psu) & !is.na(kstrata))
+stopifnot(all(!keep | valid), all(cohort$sex %in% c(1,2)))
+# 아래 그림에 필요한 열 이름만 변경. 원래 선정 규칙 및 계산 결과 유지.
+names(flow) <- c('stage','n','excluded')
+record_qa('Missingness in the analytic cohort', missing_table)
+stopifnot(missing_table$n_missing[missing_table$variable=="edu"]==1321L,
+          missing_table$n_missing[missing_table$variable=="HE_BMI"]==423L)
+record_qa('통합가중치 산식', 'w_6yr = wt_itvex / 6. 원래 kstrata 주분석. 연도×kstrata 민감도 비교. 제8기(2026-02 개정) pp.29,37 및 제9기(2026-07 개정) pp.31,39 원문 확인.')
+r <- raw[valid,];r$idx <- seq_len(nrow(r));r$ok <- keep[valid];r$w <- r$wt_itvex/6
+r$q <- r$ho_incm5;r$sex_f <- factor(r$sex,levels=c(2,1),labels=c('Female','Male'));r$yr <- factor(r$year);r$period <- factor(ifelse(r$year<=2021,'2019-2021','2022-2024'))
+A <- c('30-39','40-49','50-59','60-69','70+');A4 <- c('30-49','50-59','60-69','70+')
+r$a <- cut(r$age,c(30,40,50,60,70,Inf),right=FALSE,labels=A);r$a4 <- cut(r$age,c(30,50,60,70,Inf),right=FALSE,labels=A4)
+r$edu_f <- factor(r$edu,levels=1:4);r$u <- as.integer(r$DE1_dg==0);r$dx <- r$DE1_dg %in% 1;r$tr <- r$DE1_31 %in% 1|r$DE1_32 %in% 1;r$fp <- !is.na(r$HE_glu)&r$HE_glu>=126;r$hb <- !is.na(r$HE_HbA1c)&r$HE_HbA1c>=6.5
+r$FPG <- r$fp|r$dx|r$tr;r$HbA1c <- r$hb|r$dx|r$tr;r$Combined <- r$fp|r$hb|r$dx|r$tr
+r$relax <- with(r,!is.na(age)&age>=30&HE_prg %in% c(0,8)&q %in% 1:5&DE1_dg %in% 0:1&DE1_31 %in% c(0,1,8)&DE1_32 %in% c(0,1,8)&!is.na(HE_HbA1c))
+r$pattern <- ifelse(r$fp&r$hb,'Both',ifelse(r$fp,'FPG only',ifelse(r$hb,'HbA1c only','Neither')))
+r$h <- factor(r$kstrata);r$j <- interaction(r$h,r$psu,drop=TRUE)
+J <- nlevels(r$j);frame <- r[match(levels(r$j),as.character(r$j)),]; h <- as.integer(factor(frame$h));nh <- as.numeric(table(h));df <- J-length(nh);crit <- qt(.975,df)
+stopifnot(J==1140, length(nh)==54, all(nh>1),sum(r$Combined&r$ok)==5181,sum(r$u[r$ok&r$Combined])==1350)
+record_qa('표본설계 및 미진단자 치료 비해당', data.frame(n=nrow(r),cohort=sum(r$ok),psu=J,strata=length(nh),df=df,skip_n=sum(r$ok&r$u==1&r$DE1_31==8&r$DE1_32==8),n_undiagnosed=sum(r$ok&r$u==1)))
+record_qa('연도별 미진단자 치료 문항 코딩', with(r[r$ok & r$u==1,],table(yr,DE1_31,DE1_32,useNA='ifany')))
+official_mismatch <- sum(r$ok & !is.na(r$HE_DM_HbA1c) & (r$Combined!=(r$HE_DM_HbA1c==3)),na.rm=TRUE)
+record_qa('공식 당뇨 분류 교차검증', data.frame(official_mismatch=official_mismatch))
+stopifnot(official_mismatch==0)
+
+stopifnot(identical(as.character(r$ID[r$ok]), as.character(cohort$ID)),
+          all(r$FPG[r$ok] == cohort$dm_fpg),
+          all(r$HbA1c[r$ok] == cohort$dm_hba1c),
+          all(r$Combined[r$ok] == cohort$dm_combined),
+          all(r$w[r$ok] == cohort$weight_6yr))
+record_qa('Cohort and diagnostic definition consistency', 'ID 순서, 3개 당뇨병 판정, 통합가중치 일치')
+
+std_pop_30plus <- c('30-39'=8627773,'40-49'=8206397,'50-59'=5147501,'60-69'=3635784,'70+'=2631178)
+std_pop_4 <- c(sum(std_pop_30plus[1:2]), std_pop_30plus[3:5])
+
+# Taylor 선형화, 가중 회귀 및 predictive margins 함수
+agg <- function(idx,x) { x <- as.matrix(x); z <- matrix(0,J,ncol(x)); s <- rowsum(x,as.integer(r$j[idx]),reorder=FALSE);z[as.integer(rownames(s)),] <- s;z }
+V <- function(z) { z <- as.matrix(z); means <- rowsum(z,h,reorder=TRUE)/nh;zz <- (z-means[h,,drop=FALSE])*sqrt(nh[h]/(nh[h]-1));crossprod(zz) }
+ci <- function(x,z,log=FALSE) { se <- sqrt(max(0,V(z)[1,1]));o <- c(x,x-crit*se,x+crit*se);if(log) exp(o) else o }
+trip <- function(a,m=100) setNames(as.list(ci(a$v,a$z)*m),c('estimate','low','high'))
+ratio <- function(d,y) { stopifnot(nrow(d)>0,!anyNA(y));w <- d$w/sum(d$w);p <- sum(w*y);list(v=p,z=agg(d$idx,w*(y-p))) }
+fit <- function(d,form) { d <- droplevels(d);g <- glm(as.formula(paste('y~',form)),data=d,weights=w/mean(w),family=quasibinomial(),na.action=na.fail);X <- model.matrix(g);p <- fitted(g); b <- coef(g);stopifnot(g$converged,!anyNA(b)); bread <- solve(crossprod(X,X*(d$w*p*(1-p))));B <- agg(d$idx,X*(d$w*(d$y-p)))%*%bread;colnames(B) <- names(b);list(g=g,b=b,B=B,d=d) }
+pred <- function(m,ref,...) { dd <- ref; for(n in names(list(...))) { v <- list(...)[[n]];if(is.factor(dd[[n]])) dd[[n]] <- factor(rep(v,nrow(dd)),levels=levels(dd[[n]])) else dd[[n]] <- rep(v,nrow(dd)) };X <- model.matrix(delete.response(terms(m$g)),dd,contrasts.arg=m$g$contrasts,xlev=m$g$xlevels);X <- X[,names(m$b),drop=FALSE];p <- plogis(drop(X%*%m$b));w <- ref$w/sum(ref$w);v <- sum(w*p);G <- colSums(X*(w*p*(1-p)));list(v=v,z=m$B%*%G+agg(ref$idx,w*(p-v))) }
+OR <- function(m,k) { b <- m$b[k];z <- m$B[,k,drop=FALSE];a <- ci(b,z,TRUE);setNames(as.list(c(a,2*pt(-abs(b/sqrt(V(z)[1,1])),df))),c('OR','low','high','p')) }
+wald <- function(b,z) { S <- V(z); k <- length(b);stopifnot(qr(S)$rank==k);pf(drop(crossprod(b,solve(S,b)))/k,k,df,lower.tail=FALSE) }
+contrast <- function(m,k) wald(m$b[k],m$B[,k,drop=FALSE])
+rdrr <- function(a,b) { rd <- ci(b$v-a$v,b$z-a$z)*100;rr <- ci(log(b$v/a$v),b$z/b$v-a$z/a$v,TRUE);setNames(as.list(c(rd,rr)),c('RD','RD_low','RD_high','RR','RR_low','RR_high')) }
+row <- function(...) as.data.frame(list(...),check.names=FALSE);pref <- function(a,s) setNames(a,paste0(s,names(a)))
+# 공통 제한 3차 스플라인: 30, 49, 64, 80세
+r$age_scaled <- (r$age-30)/10
+Dnew <- function(k) (pmax(r$age_scaled-k,0)^3-pmax(r$age_scaled-5,0)^3)/(5-k)
+r$age_nl1 <- Dnew(0)-Dnew(3.4); r$age_nl2 <- Dnew(1.9)-Dnew(3.4)
+C <- c('FPG','HbA1c','Combined');F <- 'factor(q)+age_scaled+age_nl1+age_nl2+sex_f+yr';T <- 'q+age_scaled+age_nl1+age_nl2+sex_f+yr';results <- new.env();models <- list();trends <- list()
+# 결과표 키는 .table_key로 받는다. n(표본수)이 기존 name 인수에
+# 부분 매칭되어 환경에 숫자 인덱스로 접근하는 오류를 방지한다.
+add <- function(.table_key, ...) {
+  stopifnot(is.character(.table_key), length(.table_key) == 1L,
+            !is.na(.table_key), nzchar(.table_key))
+  x <- do.call(row, list(...))
+  previous <- get0(.table_key, envir = results, inherits = FALSE,
+                   ifnotfound = NULL)
+  assign(.table_key, rbind(previous, x), envir = results)
+  invisible(NULL)
+}
+# 실제 do.call() 호출 형태로 저장 함수 자체를 확인하고 임시 항목 제거.
+do.call(add, list('.qa_add_test', n = 2L, estimate = 1))
+do.call(add, list('.qa_add_test', n = 3L, estimate = 2))
+stopifnot(identical(results[['.qa_add_test']]$n, c(2L, 3L)),
+          nrow(results[['.qa_add_test']]) == 2L)
+rm(list = '.qa_add_test', envir = results)
+record_qa('결과표 저장 함수 점검', 'Aggregate row accumulation verified')
+
+co <- r[r$ok, ]
+# 주분석·전체 성인 동일분모 분석
+for(typ in c('Conditional','Population')) {
+ for(k in C) {
+  d <- r[r$ok & (if(typ=='Conditional') r[[k]] else TRUE),]; d$y <- if(typ=='Conditional') d$u else as.integer(d$u==1 & switch(k,FPG=d$fp,HbA1c=d$hb,Combined=d$fp|d$hb));
+  z <- ratio(d,d$y);do.call(add,c(list('Table2_rates',type=typ,criterion=k,n=nrow(d),events=sum(d$y)),trip(z)))
+  m <- fit(d,F);mt <- fit(d,T);key <- paste(typ,k);models[[key]] <- m;trends[[key]] <- mt
+  do.call(add,c(list('Table4_income_OR',type=typ,criterion=k),pref(OR(m,'factor(q)5'),'Q5_'),pref(OR(mt,'q'),'trend_'),list(global_p=contrast(m,grep('^factor\\(q\\)',names(m$b),value=TRUE)))))
+  pp <- lapply(1:5,function(q)pred(m,d,q=q));for(q in 1:5) do.call(add,c(list('Supplementary_Table11_margins_all_quintiles',type=typ,criterion=k,q=q),trip(pp[[q]])))
+  do.call(add,c(list('Table3_predictive_margins_gap',type=typ,criterion=k,Q1=100*pp[[1]]$v,Q5=100*pp[[5]]$v),rdrr(pp[[1]],pp[[5]])))
+  for(q in 1:5) { dd <- d[d$q==q,];do.call(add,c(list('Supplementary_Figure2_crude_rates',type=typ,criterion=k,q=q,n=nrow(dd)),trip(ratio(dd,dd$y)))) }
+  # survey 교차검증: 도메인 평균과 회귀계수. 같은 원자료 행 순서.
+  dy <- r;dy$y <- 0;dy$y[d$idx] <- d$y;dy$domain <- seq_len(nrow(r)) %in% d$idx
+  ds <- svydesign(ids=~j,strata=~h,weights=~w,data=dy,nest=TRUE); ds <- subset(ds,domain)
+  ss <- svymean(~y,ds); sg <- svyglm(as.formula(paste('y~',F)),ds,family=quasibinomial())
+  stopifnot(abs(coef(ss)[1]-z$v)<1e-8,max(abs(coef(sg)-m$b))<1e-5)
+  record_qa(paste('survey 교차검증',typ,k), data.frame(rate_diff=unname(coef(ss)[1]-z$v),max_coef_diff=max(abs(coef(sg)-m$b)),SE_survey=unname(SE(ss)[1]),SE_linearized=sqrt(V(z$z)[1,1]),max_vcov_diff=max(abs(unname(vcov(sg))-V(m$B)))))
+  if(typ=='Conditional') {
+   ma <- fit(d,'factor(q)+a+sex_f+yr')
+   for(g in c('a','sex_f')) for(lev in if(g=='a')A else c('Male','Female')) {
+    dd <- d[as.character(d[[g]])==lev,]; group <- if(g=='a')'age_group' else 'sex'
+    do.call(add,c(list('Table6_subgroup_probabilities',criterion=k,group=group,level=lev,measure='crude',n=nrow(dd)),trip(ratio(dd,dd$y))))
+    p <- if(g=='a')pred(ma,d,a=lev) else pred(m,d,sex_f=lev)
+    do.call(add,c(list('Table6_subgroup_probabilities',criterion=k,group=group,level=lev,measure='adjusted',n=nrow(dd)),trip(p)))
+   }
+   for(y in 2019:2024) { dd <- d[d$year==y,];do.call(add,c(list('Supplementary_Figure1_annual_rates',criterion=k,year=y,n=nrow(dd),events=sum(dd$y)),trip(ratio(dd,dd$y)))) }
+   for(pe in levels(r$period)) { dd <- d[d$period==pe,];do.call(add,c(list('Supplementary_Table4_period',criterion=k,period=pe,n=nrow(dd),events=sum(dd$y)),trip(ratio(dd,dd$y)),pref(OR(fit(dd,T),'q'),'trend_'))) }
+   mp <- fit(d,'q*period+age_scaled+age_nl1+age_nl2+sex_f');mf <- fit(d,'factor(q)*period+age_scaled+age_nl1+age_nl2+sex_f');add('Supplementary_Table5_period_interaction',criterion=k,trend_p=contrast(mp,grep(':',names(mp$b),value=TRUE)),factor_p=contrast(mf,grep(':',names(mf$b),value=TRUE)))
+   dc <- d[!is.na(d$edu_f)&!is.na(d$HE_BMI),];do.call(add,c(list('Supplementary_Table6_complete_case',criterion=k,n=nrow(dc),excluded=nrow(d)-nrow(dc)),OR(fit(dc,paste0(T,'+edu_f+HE_BMI')),'q')))
+   for(method in c('2005_5','2005_4','Observed_4')) {
+    levs <- if(method=='2005_5')A else A4;col <- if(method=='2005_5')'a' else 'a4'; pop <- if(method=='2005_5')std_pop_30plus else std_pop_4
+    ss <- if(method=='Observed_4')lapply(levs,function(a)ratio(co,co[[col]]==a)) else lapply(pop/sum(pop),function(w)list(v=w,z=matrix(0,J,1)))
+    vals <- lapply(c(1,5),function(q){v <- 0;z <- matrix(0,J,1);for(i in seq_along(levs)){dd <- d[d$q==q & d[[col]]==levs[i],];p <- ratio(dd,dd$y);v <- v+ss[[i]]$v*p$v;z <- z+ss[[i]]$v*p$z+p$v*ss[[i]]$z};list(v=v,z=z)})
+    do.call(add,c(list('Supplementary_Table14_direct_standardization',criterion=k,method=method,Q1=vals[[1]]$v*100,Q5=vals[[2]]$v*100),rdrr(vals[[1]],vals[[2]])))
+   }
+  }
+ }
+ # joint fully interacted regression, equivalently separate coefficient equations and common PSU covariance
+ for(mode in c('trend','categorical','age','sex')) {
+  mm <- if(mode=='trend')trends else models;m0 <- mm[[paste(typ,'FPG')]];terms <- switch(mode,trend='q',categorical=grep('^factor\\(q\\)',names(m0$b),value=TRUE),age=c('age_scaled','age_nl1','age_nl2'),sex='sex_fMale');bs <- numeric();zs <- matrix(numeric(),J,0)
+  for(k in C[-1]) { m <- mm[[paste(typ,k)]];b <- m$b[terms]-m0$b[terms];z <- m$B[,terms,drop=FALSE]-m0$B[,terms,drop=FALSE];bs <- c(bs,b);zs <- cbind(zs,z);if(mode=='trend'){vv <- ci(b,z,TRUE);add('Supplementary_Table15_common_denominator_interaction_CI',type=typ,contrast=paste(k,'vs FPG'),ratio_OR=vv[1],low=vv[2],high=vv[3])} }
+  add('Table5_interactions',type=typ,test=mode,p=wald(bs,zs))
+ }
+}
+
+# 검사양성 유형과 민감도 분석
+pat <- r[r$ok&r$u==1&(r$fp|r$hb),];stopifnot(nrow(pat)==1350)
+for(k in c('FPG only','HbA1c only','Both')) {
+ do.call(add,c(list('Table6_patterns',pattern=k,n=sum(pat$pattern==k)),trip(ratio(pat,pat$pattern==k))))
+ dd <- pat[pat$pattern==k,];for(g in c('a','sex_f','q')) for(lev in switch(g,a=A,sex_f=c('Male','Female'),q=1:5)) do.call(add,c(list('Table6_pattern_profiles',pattern=k,variable=g,level=as.character(lev),n=sum(dd[[g]]==lev)),trip(ratio(dd,dd[[g]]==lev))))
+ for(q in 1:5){d <- pat[pat$q==q,];do.call(add,c(list('Supplementary_Table8_pattern_income',q=q,pattern=k,n=sum(d$pattern==k)),trip(ratio(d,d$pattern==k))))}
+ d <- pat;d$y <- as.integer(d$pattern==k);m <- fit(d,'factor(q)');add('Supplementary_Table8_pattern_income_test',pattern=k,p=contrast(m,grep('^factor\\(q\\)',names(m$b),value=TRUE)))
+}
+for(k in c('original','no_fasting_or_FPG_requirement','FPG_available_no_fasting_requirement')) {
+ mask <- switch(k,original=r$ok,no_fasting_or_FPG_requirement=r$relax,FPG_available_no_fasting_requirement=r$relax&!is.na(r$HE_glu));d <- r[mask&r$HbA1c,];d$y <- d$u;do.call(add,c(list('Supplementary_Table7_HbA1c_fasting',analysis=k,n_cohort=sum(mask),n=nrow(d),events=sum(d$y)),trip(ratio(d,d$y)),pref(OR(fit(d,T),'q'),'trend_')))
+}
+# 2022년 이후 연구자용 환산 민감도 시나리오. 원자료 주분석 유지.
+# 제9기 이용지침서 p.181: 2022년 이후 자료에 연구자용 y=1.034*x-0.0448 적용. 공식 통계는 전환하지 않은 원자료 사용.
+hb_adj <- !is.na(r$HE_HbA1c)&ifelse(r$year>=2022,1.034*r$HE_HbA1c-.0448,r$HE_HbA1c)>=6.5
+for(k in c('HbA1c','Combined')) for(pe in c('All',levels(r$period))) for(mode in c('Original','Converted_2022plus')) {
+ hb <- if(mode=='Original')r$hb else hb_adj;lab <- if(k=='HbA1c')hb else hb|r$fp;d <- r[r$ok&(lab|r$dx|r$tr)&(if(pe=='All')TRUE else r$period==pe),];d$y <- d$u;do.call(add,c(list('Supplementary_Table16_HbA1c_conversion',criterion=k,period=pe,method=mode,n=nrow(d),events=sum(d$y)),trip(ratio(d,d$y)),pref(OR(fit(d,T),'q'),'trend_')))
+}
+# 진단기준별 보정확률 및 Holm 쌍별 비교
+stack <- do.call(rbind,lapply(C,function(k){d <- models[[paste('Conditional',k)]]$d;d$criterion <- k;d}));stack$criterion <- factor(stack$criterion,levels=C);m <- fit(stack,paste0('criterion+',F));ref <- models[['Conditional Combined']]$d;ref$criterion <- factor('FPG',levels=C)
+for(k in C) do.call(add,c(list('Supplementary_Table10A_criterion_probability',criterion=k),trip(pred(m,ref,criterion=k))))
+for(pair in list(c('HbA1c','FPG'),c('Combined','FPG'),c('Combined','HbA1c'))){v <- setNames(rep(0,length(m$b)),names(m$b));if(pair[1]!='FPG')v[paste0('criterion',pair[1])] <- 1;if(pair[2]!='FPG')v[paste0('criterion',pair[2])] <- -1;b <- sum(v*m$b);z <- m$B%*%v;vv <- ci(b,z,TRUE);add('Supplementary_Table10B_pairwise_OR',contrast=paste(pair,collapse=' vs '),OR=vv[1],low=vv[2],high=vv[3],p=2*pt(-abs(b/sqrt(V(z)[1,1])),df))}
+results[['Supplementary_Table10B_pairwise_OR']]$holm_p <- p.adjust(results[['Supplementary_Table10B_pairwise_OR']]$p,'holm')
+
+getres <- function(.table_key) {
+  if (!exists(.table_key, envir = results, inherits = FALSE)) {
+    stop('생성되지 않은 결과표: ', .table_key, call. = FALSE)
+  }
+  get(.table_key, envir = results, inherits = FALSE)
+}
+p0 <- getres('Table6_patterns')
+s8 <- getres('Supplementary_Table8_pattern_income')
+s8test <- getres('Supplementary_Table8_pattern_income_test')
+s8$global_p <- s8test$p[match(s8$pattern,s8test$pattern)]
+# Crude and adjusted subgroup probabilities
+s9 <- getres('Table6_subgroup_probabilities')
+s9keys <- c('criterion','group','level','n')
+s9c <- s9[s9$measure=='crude',c(s9keys,'estimate','low','high')]
+s9a <- s9[s9$measure=='adjusted',c(s9keys,'estimate','low','high')]
+names(s9c)[5:7] <- c('crude_pct','crude_low','crude_high')
+names(s9a)[5:7] <- c('adjusted_pct','adjusted_low','adjusted_high')
+s9out <- merge(s9c,s9a,by=s9keys,sort=FALSE)
+stopifnot(nrow(s8)==15L, nrow(s9out)==21L)
+rates <- getres('Table2_rates')
+stopifnot(all(rates$n==c(4712,4863,5181,28928,28928,28928)),
+          all(rates$events==rep(c(881,1032,1350),2)))
+record_qa('S13 소득 경계금액 출처', '제8기 p.86 및 제9기 p.96의 가구 기준 24개 경계금액 원문 대조: 모두 일치. ho_incm5는 가구 기준이며 incm5와 구별.')
+record_qa('설계 및 변환식 확인 사항', '원래 kstrata 주분석 및 연도×kstrata 비교. 제8기 p.37 및 제9기 p.39 원문 확인. 제9기 p.181의 2022년 이후 연구자용 HbA1c 전환식은 민감도 분석에만 적용하며 공식 통계와 같은 원자료를 주분석에 사용.')
+
+plot_series <- function(dat,x,filename,xlab,ylab){png(file.path(main,filename),width=2400,height=1650,res=300);on.exit(dev.off());plot(range(dat[[x]]),range(c(dat$low,dat$high)),type='n',xlab=xlab,ylab=ylab,xaxt='n');axis(1,at=sort(unique(dat[[x]])));for(i in seq_along(C)){d <- dat[dat$criterion==C[i],];d <- d[order(d[[x]]),];lines(d[[x]],d$estimate,type='b',pch=i+14,lty=i);arrows(d[[x]],d$low,d[[x]],d$high,angle=90,code=3,length=.035)};legend('topright',c('FPG','HbA1c','Either test'),lty=1:3,pch=15:17,bty='n')}
+# Figure_S1_annual_conditional_rates.png ----
+plot_series(results[['Supplementary_Figure1_annual_rates']],'year','Figure_S1_annual_conditional_rates.png','Year','Undiagnosed among diabetes (%)')
+# Figure_S2_crude_conditional_rates.png ----
+plot_series(subset(results[['Supplementary_Figure2_crude_rates']],type=='Conditional'),'q','Figure_S2_crude_conditional_rates.png','Income quintile','Undiagnosed among diabetes (%)')
+# Figure_1_participant_flow.png ----
+png(file.path(main,'Figure_1_participant_flow.png'),width=2250,height=2100,res=300)
+par(mar=c(0,0,0,0));plot.new();plot.window(xlim=c(0,1),ylim=c(0,1));ff <- flow[1:8,];ff <- rbind(ff,flow[nrow(flow),]);labs <- c('Pooled data','Age >=30','Nonpregnant','Fasting >=8h','FPG valid','HbA1c valid','Income valid','Diagnosis/treatment valid','Design valid');yy <- seq(.94,.06,length.out=nrow(ff));for(i in seq_len(nrow(ff))){rect(.14,yy[i]-.035,.67,yy[i]+.035);text(.405,yy[i],paste(labs[i],format(ff$n[i],big.mark=','),sep=': '),cex=.8);if(i<nrow(ff)){arrows(.405,yy[i]-.035,.405,yy[i+1]+.035,length=.07);text(.82,mean(yy[i:(i+1)]),paste('Excluded',ff$n[i]-ff$n[i+1]),cex=.7)}};dev.off()
+
+# 둘 모두 동일 설계 프레임·가중치·분석 도메인 유지.
+# 연령 스플라인: 전체 분석대상에서 결정한 공통 절점(49,64), 경계(30,80).
+# 아래 기저는 선형항 + 2개 비선형항으로, 동일 절점의 ns(..., df=3)과 같은 함수공간.
+primary_state <- list(h=h,nh=nh,df=df,crit=crit)
+stopifnot(length(unique(r$psu))==J,
+          all(tapply(r$year,r$psu,function(z)length(unique(z)))==1L),
+          all(tapply(r$kstrata,r$psu,function(z)length(unique(z)))==1L))
+knots_agecheck <- as.numeric(quantile(r$age[r$ok],c(0,1/3,2/3,1),type=7))
+stopifnot(identical(knots_agecheck,c(30,49,64,80)))
+ka <- (knots_agecheck-knots_agecheck[1])/10
+r$age_scaled <- (r$age-knots_agecheck[1])/10
+D_agecheck <- function(k) (pmax(r$age_scaled-k,0)^3-pmax(r$age_scaled-ka[4],0)^3)/(ka[4]-k)
+r$age_nl1 <- D_agecheck(ka[1])-D_agecheck(ka[3]); r$age_nl2 <- D_agecheck(ka[2])-D_agecheck(ka[3])
+# PSU 순서는 주분석의 r$j와 동일하게 유지; 분산 중심화에 쓰는 층만 교체.
+psu_first <- match(levels(r$j),as.character(r$j))
+set_design_agecheck <- function(scheme) {
+  hh <- if(scheme=='원래 kstrata') r$kstrata[psu_first] else interaction(r$year,r$kstrata,drop=TRUE)[psu_first]
+  h <<- as.integer(factor(hh)); nh <<- as.numeric(table(h)); df <<- J-length(nh); crit <<- qt(.975,df)
+  stopifnot(all(nh>1),length(nh)==(if(scheme=='원래 kstrata')54L else 162L))
+}
+fmt_agecheck <- function(a,digits=3L) sprintf(paste0('%.',digits,'f (%.',digits,'f~%.',digits,'f)'),a[1],a[2],a[3])
+rows_agecheck <- list(); ii_agecheck <- 0L
+age_forms_agecheck <- c('연속형'='age','범주형'='a','자연 3차 스플라인'='age_scaled+age_nl1+age_nl2')
+for (scheme in c('원래 kstrata','연도×kstrata')) {
+ set_design_agecheck(scheme)
+ for (age_name in names(age_forms_agecheck)) {
+  if(scheme=='연도×kstrata' && age_name!='연속형') next
+  aa <- age_forms_agecheck[[age_name]]
+  for(typ in c('Conditional','Population')) {
+   mm <- list(); tt <- list(); dd_agecheck <- list(); pp_agecheck <- list()
+   for(k in C) {
+    d <- r[r$ok & (if(typ=='Conditional') r[[k]] else TRUE),]
+    d$y <- if(typ=='Conditional') d$u else as.integer(d$u==1 & switch(k,FPG=d$fp,HbA1c=d$hb,Combined=d$fp|d$hb))
+    mm[[k]] <- fit(d,paste('factor(q)',aa,'sex_f','yr',sep='+'))
+    tt[[k]] <- fit(d,paste('q',aa,'sex_f','yr',sep='+'))
+    dd_agecheck[[k]] <- d
+    pp_agecheck[[k]] <- list(pred(mm[[k]],d,q=1),pred(mm[[k]],d,q=5))
+    # 독립 survey 패키지 대조(회귀계수 및 공분산, 전체 설계에서 도메인 추출)
+    dy_agecheck <- r; dy_agecheck$y <- 0; dy_agecheck$y[d$idx] <- d$y; dy_agecheck$domain <- seq_len(nrow(r)) %in% d$idx
+    dy_agecheck$st_agecheck <- if(scheme=='원래 kstrata') factor(dy_agecheck$kstrata) else interaction(dy_agecheck$year,dy_agecheck$kstrata,drop=TRUE)
+    ds_agecheck <- subset(svydesign(ids=~psu,strata=~st_agecheck,weights=~w,data=dy_agecheck,nest=TRUE),domain)
+    sg_agecheck <- svyglm(as.formula(paste('y~factor(q)+',aa,'+sex_f+yr')),ds_agecheck,family=quasibinomial())
+    stopifnot(max(abs(coef(sg_agecheck)-mm[[k]]$b))<1e-5)
+    record_qa(paste('survey 교차검증',scheme,age_name,typ,k),data.frame(max_coef_diff=max(abs(coef(sg_agecheck)-mm[[k]]$b)),max_vcov_diff=max(abs(unname(vcov(sg_agecheck))-V(mm[[k]]$B)))))
+   }
+   joint_agecheck <- function(ms,terms) {
+     ref <- ms[['FPG']]; b <- unlist(lapply(C[-1],function(k)ms[[k]]$b[terms]-ref$b[terms]),use.names=FALSE)
+     z <- do.call(cbind,lapply(C[-1],function(k)ms[[k]]$B[,terms,drop=FALSE]-ref$B[,terms,drop=FALSE]));wald(b,z)
+   }
+   p_tr <- joint_agecheck(tt,'q'); p_cat <- joint_agecheck(mm,grep('^factor\\(q\\)',names(mm[['FPG']]$b),value=TRUE))
+   for(k in C) {
+    m <- mm[[k]]; mt <- tt[[k]]; d <- dd_agecheck[[k]]; pp <- pp_agecheck[[k]]; g <- rdrr(pp[[1]],pp[[2]])
+    aor <- OR(m,'factor(q)5'); tor <- OR(mt,'q'); ii_agecheck <- ii_agecheck+1L
+    rows_agecheck[[ii_agecheck]] <- data.frame(설계=scheme,연령모형=age_name,분모=if(typ=='Conditional')'유병자' else '전체 성인',기준=if(k=='Combined')'통합기준' else k,n=nrow(d),미인지자=sum(d$y),Q1=100*pp[[1]]$v,Q5=100*pp[[2]]$v,Q5_OR=fmt_agecheck(unlist(aor[1:3])),추세_OR=fmt_agecheck(unlist(tor[1:3])),추세_p=tor$p,RD=fmt_agecheck(unlist(g[1:3]),2),RR=fmt_agecheck(unlist(g[4:6])),선형추세_상호작용_p=p_tr,범주형_상호작용_p=p_cat,층수=length(nh),PSU수=J,설계자유도=df,check.names=FALSE)
+    if(age_name=='자연 3차 스플라인') record_qa(paste('연령 비선형항 공동 Wald 검정',typ,k),contrast(m,c('age_nl1','age_nl2')))
+   }
+  }
+ }
+}
+# 원래 주분석 설계 상태 복원
+h <- primary_state$h; nh <- primary_state$nh; df <- primary_state$df; crit <- primary_state$crit
+all_agecheck <- do.call(rbind,rows_agecheck)
+s17 <- subset(all_agecheck,연령모형=='연속형');s18 <- subset(all_agecheck,설계=='원래 kstrata')
+stopifnot(nrow(s17)==12L,nrow(s18)==18L,all(is.finite(s17$추세_p)),all(is.finite(s18$추세_p)))
+record_qa('Common spline knots (including boundaries)',knots_agecheck)
+
+# 동등성, 확인적 정의, 소득분위 분포, 검사양성 구성, Hb 분석
+# 모든 결과는 원래 kstrata 설계로 계산. 동등성은 사후 탐색이며 한계는 예시적임.
+SPL <- 'age_scaled+age_nl1+age_nl2'
+r$Intersection <- (r$fp & r$hb) | r$dx | r$tr
+C4 <- c(C,'Intersection')
+make_d <- function(typ,k,mask=r$ok) {
+ d <- r[mask & (if(typ=='Conditional')r[[k]] else TRUE),]
+ lab <- switch(k,FPG=d$fp,HbA1c=d$hb,Combined=d$fp|d$hb,Intersection=d$fp&d$hb)
+ d$y <- if(typ=='Conditional')d$u else as.integer(d$u==1 & lab);d
+}
+tost_new <- function(b,z,lo,hi,logscale=FALSE) {
+ s <- sqrt(V(z)[1,1]);stopifnot(is.finite(s),s>0)
+ a <- c(b,b-qt(.95,df)*s,b+qt(.95,df)*s)
+ lim <- if(logscale)log(c(lo,hi)) else c(lo,hi)
+ p <- max(pt((b-lim[1])/s,df,lower.tail=FALSE),pt((b-lim[2])/s,df))
+ if(logscale)a <- exp(a)
+ list(lower=lo,upper=hi,estimate=a[1],CI90lo=a[2],CI90hi=a[3],p_TOST=p,equivalent=p<.05)
+}
+for(typ in c('Conditional','Population')) {
+ mm <- tt <- pm <- list()
+ for(k in C4) {
+  d <- make_d(typ,k); m <- fit(d,F); mt <- fit(d,T); mm[[k]] <- m;tt[[k]] <- mt
+  pp <- lapply(1:5,function(q)pred(m,d,q=q));pm[[k]] <- pp
+  do.call(add,c(list('new_main_rates',type=typ,criterion=k,n=nrow(d),events=sum(d$y)),trip(ratio(d,d$y)),list(Q1=pp[[1]]$v*100,Q5=pp[[5]]$v*100),rdrr(pp[[1]],pp[[5]]),pref(OR(m,'factor(q)5'),'Q5_'),pref(OR(mt,'q'),'trend_'),list(global_p=contrast(m,grep('^factor\\(q\\)',names(m$b),value=TRUE)),nonlinear_p=contrast(m,c('age_nl1','age_nl2')))))
+  for(q in 1:5)do.call(add,c(list('new_all_margins',type=typ,criterion=k,q=q),trip(pp[[q]])))
+  # Apparent calibration: 동일 자료 내 적합값 검증, 외부검증 아님
+  for(model_name in c('linear','spline')) {
+   mc <- if(model_name=='linear')fit(d,'factor(q)+age+sex_f+yr') else m
+   ppred <- fitted(mc$g); grp <- integer(length(ppred));grp[order(ppred)] <- ceiling(seq_along(ppred)*10/length(ppred))
+   for(g in 1:10){z <- d[grp==g,];add('new_calibration',type=typ,criterion=k,model=model_name,decile=g,predicted=weighted.mean(ppred[grp==g],z$w),observed=weighted.mean(z$y,z$w))}
+  }
+ }
+ for(pair in combn(C4,2,simplify=FALSE)) {
+  k <- pair[1];l <- pair[2]; b <- tt[[l]]$b['q']-tt[[k]]$b['q'];z <- tt[[l]]$B[,'q']-tt[[k]]$B[,'q'];
+  dr <- function(x)list(v=100*(x[[5]]$v-x[[1]]$v),z=100*(x[[5]]$z-x[[1]]$z));a <- dr(pm[[k]]);c1 <- dr(pm[[l]])
+  for(lim in list(c(.90,1.11),c(.95,1.05),c(.80,1.25))) do.call(add,c(list('new_tost',type=typ,comparison=paste(l,'vs',k),scale='ratio_OR'),tost_new(b,z,lim[1],lim[2],TRUE)))
+  for(lim in c(2,3,5))do.call(add,c(list('new_tost',type=typ,comparison=paste(l,'vs',k),scale='RD_diff_pp'),tost_new(c1$v-a$v,c1$z-a$z,-lim,lim)))
+ }
+ for(ks in list(C,C4))for(mode in c('trend','categorical','age','sex')) {
+  ms <- if(mode=='trend')tt else mm;ref <- ms[[ks[1]]];terms <- switch(mode,trend='q',categorical=grep('^factor\\(q\\)',names(ref$b),value=TRUE),age=c('age_scaled','age_nl1','age_nl2'),sex='sex_fMale')
+  b <- unlist(lapply(ks[-1],function(k)ms[[k]]$b[terms]-ref$b[terms]),use.names=FALSE);z <- do.call(cbind,lapply(ks[-1],function(k)ms[[k]]$B[,terms,drop=FALSE]-ref$B[,terms,drop=FALSE]));add('new_interactions',type=typ,criteria=length(ks),test=mode,p=wald(b,z))
+ }
+}
+# 소득분위 단계별 가중 비율. 유효 검진 가중치와 소득 응답자만 분모로 사용.
+base <- r$q %in% 1:5; adult <- base & !is.na(r$age) & r$age>=30; pre <- adult & r$HE_prg %in% c(0,8);fast <- !is.na(r$HE_fst)&r$HE_fst>=8
+stages <- list(all_valid=base,age30=adult,before_fasting=pre,after_fasting=pre&fast,final=r$ok)
+for(nm in names(stages)) {d <- r[stages[[nm]],];for(q in 1:5)do.call(add,c(list('new_income_audit',stage=nm,q=q,n=sum(d$q==q),weight_sum=sum(d$w[d$q==q])),trip(ratio(d,d$q==q))))}
+for(q in 1:5){d <- r[pre&r$q==q,];excluded <- !fast[d$idx];do.call(add,c(list('new_income_audit',stage='fasting_excluded_within_q',q=q,n=sum(excluded),weight_sum=sum(d$w[excluded])),trip(ratio(d,excluded))))}
+# survey 직접 대조: 통합가중치의 상수배 전후 구성비 불변, 도메인 추정 일치
+r$income_q <- factor(r$q,levels=1:5);r$age_grp <- r$a;r$pattern_f <- factor(r$pattern,levels=c('FPG only','HbA1c only','Both','Neither'))
+des_new <- svydesign(ids=~psu,strata=~kstrata,weights=~w,data=r,nest=TRUE)
+des_annual <- svydesign(ids=~psu,strata=~kstrata,weights=~wt_itvex,data=r,nest=TRUE)
+stopifnot(max(abs(coef(svymean(~income_q,subset(des_new,ok)))-coef(svymean(~income_q,subset(des_annual,ok)))))<1e-10)
+record_qa('income audit: survey domain and scaling',svymean(~income_q,subset(des_new,ok)))
+# 구성 차이의 공동 설계 Wald 검정: 독립 계산 원고와 동일한 방식.
+for(g in c('a','sex_f','q')) {
+ levs <- switch(g,a=A,sex_f=c('Male','Female'),q=1:5)
+ vals <- lapply(c('FPG only','HbA1c only','Both'),function(k){d <- pat[pat$pattern==k,];lapply(levs,function(lev)ratio(d,d[[g]]==lev))})
+ b <- numeric();z <- matrix(numeric(),J,0)
+ for(k in 2:3)for(j in seq_len(length(levs)-1L)){b <- c(b,vals[[k]][[j]]$v-vals[[1]][[j]]$v);z <- cbind(z,vals[[k]][[j]]$z-vals[[1]][[j]]$z)}
+ add('new_profile_Wald',variable=g,p=wald(b,z))
+}
+# 복합표본 Rao-Scott F 검정
+pat_des <- subset(des_new,ok & u==1 & (fp|hb));pat_des$variables$pattern_f <- droplevels(pat_des$variables$pattern_f)
+for(g in c('age_grp','sex_f','income_q')) {test <- svychisq(as.formula(paste('~pattern_f+',g)),pat_des,statistic='F');add('new_profile_RaoScott',variable=g,p=unname(test$p.value))}
+# Figure_S3_apparent_calibration.png ----
+png(file.path(main,'Figure_S3_apparent_calibration.png'),width=3000,height=2000,res=300);par(mfrow=c(2,3),mar=c(4,4,2,1));for(typ in c('Conditional','Population'))for(k in C){d <- subset(getres('new_calibration'),type==typ&criterion==k);plot(c(0,max(d$observed,d$predicted)),c(0,max(d$observed,d$predicted)),type='n',xlab='Predicted',ylab='Observed',main=paste(typ,k));abline(0,1,lty=3);for(i in 1:2){a <- d[d$model==c('linear','spline')[i],];lines(a$predicted,a$observed,type='b',pch=14+i,lty=i)};legend('topleft',c('Linear','Spline'),pch=15:16,lty=1:2,bty='n',cex=.8)};dev.off()
+# Figure_2_positive_test_profiles.png ----
+png(file.path(main,'Figure_2_positive_test_profiles.png'),width=3000,height=1333,res=300);par(mfrow=c(1,3),mar=c(5,4,3,1));for(g in c('a','sex_f','q')){d <- subset(getres('Table6_pattern_profiles'),variable==g);mat <- xtabs(estimate~pattern+level,d);barplot(mat,beside=TRUE,ylim=c(0,80),ylab='Weighted % within pattern',main=switch(g,a='Age group (years)',sex_f='Sex',q='Household income quintile'),col=c('grey30','grey65','grey90'));if(g=='a')legend('topright',rownames(mat),fill=c('grey30','grey65','grey90'),bty='n',cex=.65)};dev.off()
+# 헤모글로빈 및 빈혈 역치 민감도 분석
+# 동일 cohort 유지. 30세 이상 전체 역치 적용은 탐색적이며 WHO 2024 적용 범위(30~65세)를 별도 분석.
+stopifnot('HE_HB' %in% names(r)) # Annual SAS pipeline supplies hemoglobin.
+stopifnot(is.numeric(r$HE_HB),all(is.na(r$HE_HB)|r$HE_HB>0&r$HE_HB<30))
+r$anemia <- ifelse(is.na(r$HE_HB),NA,r$HE_HB<ifelse(r$sex==1,13,12))
+stopifnot(sum(r$ok)==28928L,sum(r$ok&!is.na(r$HE_HB))==28921L,sum(r$ok&r$anemia,na.rm=TRUE)==3356L)
+for(y in 2019:2024){d <- r[r$ok&r$year==y,];do.call(add,c(list('new_hb_availability',year=y,n=nrow(d),measured=sum(!is.na(d$HE_HB)),missing=sum(is.na(d$HE_HB)),anemia=sum(d$anemia,na.rm=TRUE)),trip(ratio(d,!is.na(d$HE_HB)))))}
+for(scenario in c('All ages','Age 30-65')) {
+ mask <- r$ok & (if(scenario=='Age 30-65')r$age<=65 else TRUE)
+ vals <- list()
+ for(k in c('FPG only','HbA1c only','Both')) {
+  d0 <- r[mask&r$u==1&r$pattern==k,];d <- d0[!is.na(d0$anemia),];vals[[k]] <- ratio(d,d$anemia)
+  do.call(add,c(list('new_anemia_pattern',scenario=scenario,pattern=k,total=nrow(d0),measured=nrow(d),missing=nrow(d0)-nrow(d),anemia=sum(d$anemia)),trip(vals[[k]])))
+ }
+ ref <- vals[['FPG only']];bs <- sapply(vals[-1],function(a)a$v-ref$v);zs <- do.call(cbind,lapply(vals[-1],function(a)a$z-ref$z));add('new_anemia_pattern_global',scenario=scenario,p=wald(bs,zs))
+ for(pair in combn(names(vals),2,simplify=FALSE)){a<-vals[[pair[1]]];b<-vals[[pair[2]]];do.call(add,c(list('new_anemia_pattern_contrasts',scenario=scenario,comparison=paste(pair[2],'vs',pair[1]),p=wald(b$v-a$v,b$z-a$z)),trip(list(v=b$v-a$v,z=b$z-a$z))))}
+}
+# 차이의 변화에 공통 PSU 공분산 반영. 비교대상 분포가 바뀌므로 매개효과 해석 금지.
+hbstore <- list()
+for(scenario in c('Hb measured','Nonanemic','Hb measured age30to65','Nonanemic age30to65')) {
+ mask <- r$ok & !is.na(r$anemia)
+ if(grepl('Nonanemic',scenario))mask <- mask & !r$anemia
+ if(grepl('30to65',scenario))mask <- mask & r$age<=65
+ for(typ in c('Conditional','Population')) {
+  ms <- vals <- list()
+  for(k in C) {
+   d <- make_d(typ,k,mask);m <- fit(d,F);ms[[k]] <- m;ma <- fit(d,'factor(q)+a+sex_f+yr');vals[[k]] <- list()
+   for(g in c('sex','age'))for(lev in if(g=='sex')c('Male','Female') else levels(droplevels(d$a))) {
+    p <- if(g=='sex')pred(m,d,sex_f=lev) else pred(ma,d,a=lev)
+    lab <- if(grepl('30to65',scenario)&&lev=='60-69')'60-65' else lev
+    key <- paste(g,lab,sep='|');vals[[k]][[key]] <- p
+    do.call(add,c(list('new_anemia_sensitivity',scenario=scenario,type=typ,criterion=k,group=g,level=lab,n=nrow(d),events=sum(d$y)),trip(p)))
+   }
+  }
+  for(mode in c('age','sex')){terms <- if(mode=='age')c('age_scaled','age_nl1','age_nl2') else 'sex_fMale';ref<-ms[['FPG']];b<-unlist(lapply(C[-1],function(k)ms[[k]]$b[terms]-ref$b[terms]),use.names=FALSE);z<-do.call(cbind,lapply(C[-1],function(k)ms[[k]]$B[,terms,drop=FALSE]-ref$B[,terms,drop=FALSE]));add('new_anemia_interaction',scenario=scenario,type=typ,test=mode,p=wald(b,z))}
+  for(key in names(vals[['FPG']])){a<-vals[['FPG']][[key]];b<-vals[['HbA1c']][[key]];delta<-list(v=b$v-a$v,z=b$z-a$z);lab<-strsplit(key,'|',fixed=TRUE)[[1]];hbstore[[paste(scenario,typ,key,sep=':')]]<-delta;do.call(add,c(list('new_anemia_criterion_difference',scenario=scenario,type=typ,group=lab[1],level=lab[2]),trip(delta)))}
+ }
+}
+for(pair in list(c('Hb measured','Nonanemic'),c('Hb measured age30to65','Nonanemic age30to65'))) {
+ for(key in names(hbstore)[startsWith(names(hbstore),paste0(pair[1],':'))]) {
+  lab<-strsplit(key,':',fixed=TRUE)[[1]];key2<-paste(c(pair[2],lab[-1]),collapse=':');a<-hbstore[[key]];b<-hbstore[[key2]];gl<-strsplit(lab[3],'|',fixed=TRUE)[[1]]
+  do.call(add,c(list('new_anemia_change_after_exclusion',scenario=pair[2],type=lab[2],group=gl[1],level=gl[2]),trip(list(v=b$v-a$v,z=b$z-a$z))))
+ }
+}
+record_qa('Hb 분석 표본 및 빈혈 역치',data.frame(cohort=sum(r$ok),Hb_measured=sum(r$ok&!is.na(r$HE_HB)),missing=sum(r$ok&is.na(r$HE_HB)),anemia=sum(r$ok&r$anemia,na.rm=TRUE),nonanemic=sum(r$ok&!r$anemia,na.rm=TRUE)))
+
+
+
+record_qa('공식 이용지침서 원문', c(
+  '제8기 2026-02 개정: pp.29,37 통합설계; pp.83,86 소득; pp.104-105 진단/치료; p.299 검사장비.',
+  '제9기 2026-07 개정: pp.31,39 통합설계; pp.93,96 소득; pp.104-105 진단/치료; pp.180-181 혈액검사; p.239 장비.',
+  'ho_incm5: 연도별 가구 기준 월가구소득/sqrt(가구원수); incm5와 구별. 원자료 코드를 재분류하지 않음.',
+  'HbA1c: 2022년 이후 연구자용 전환식, 주분석에는 원자료 사용.'))
+stopifnot(all(r$w==r$wt_itvex/6), sum(r$ok)==28928L,
+          sum(r$ok & r$u==1 & r$DE1_31==8 & r$DE1_32==8)==25097L)
+{
+  stopifnot(nrow(.audit_raw)==42750L)
+  .key <- function(z) paste(z$year,z$ID,sep=':')
+  stopifnot(!anyDuplicated(.key(.audit_raw)),!anyDuplicated(.key(raw)))
+  .ord <- match(.key(raw),.key(.audit_raw));stopifnot(!anyNA(.ord))
+  for(nm in c('ho_incm5','wt_itvex','kstrata','psu')) {
+    aa <- raw[[nm]];bb <- .audit_raw[[nm]][.ord]
+    stopifnot(isTRUE(all.equal(aa,bb,check.attributes=FALSE,tolerance=1e-10)))
+  }
+  .hv <- .audit_raw[.audit_raw$ho_incm5 %in% 1:5 & is.finite(.audit_raw$wt_hs) & .audit_raw$wt_hs>0,]
+  stopifnot(!anyNA(.hv$ID_fam),all(nzchar(.hv$ID_fam)))
+  .hk <- paste(.hv$year,.hv$ID_fam,sep=':')
+  stopifnot(all(vapply(split(.hv$ho_incm5,.hk),function(z) length(unique(z))==1L,logical(1))),
+            all(vapply(split(.hv$wt_hs,.hk),function(z) length(unique(z))==1L,logical(1))))
+  .hh <- .hv[!duplicated(.hk),];stopifnot(nrow(.hh)==20737L)
+  .hh_rows <- function(d,label,weighted) {
+    w <- if(weighted) d$wt_hs/6 else rep(1,nrow(d))
+    do.call(rbind,lapply(1:5,function(q) data.frame(stage=label,quintile=q,n=sum(d$ho_incm5==q),total_n=nrow(d),percent=100*sum(w[d$ho_incm5==q])/sum(w))))
+  }
+  .hh_out <- rbind(.hh_rows(.hh,'household_unweighted',FALSE),.hh_rows(.hh,'household_weighted',TRUE),
+    do.call(rbind,lapply(2019:2024,function(y) rbind(.hh_rows(.hh[.hh$year==y,],paste0('household_unweighted_',y),FALSE),.hh_rows(.hh[.hh$year==y,],paste0('household_weighted_',y),TRUE)))))
+  stopifnot(identical(as.integer(table(factor(.hh$year,levels=2019:2024))),c(3645L,3293L,3398L,3248L,3537L,3616L)))
+  rm(.audit_raw,.hv,.hh)
+}
+
+
+# It uses the same freshly generated input and the original survey-design equations.
+# No command-line argument, external script, or prepared CSV is required.
+run_sensitivity <- function(input) {
+  stopifnot(file.exists(input))
+  raw <- read.csv(input,check.names=FALSE,fileEncoding='UTF-8-BOM')
+  valid <- with(raw,!is.na(wt_itvex)&wt_itvex>0&!is.na(psu)&!is.na(kstrata))
+  r <- raw[valid,]; r$idx <- seq_len(nrow(r)); r$w <- r$wt_itvex/6
+  r$ok <- with(r,!is.na(age)&age>=30&HE_prg%in%c(0,8)&!is.na(HE_fst)&HE_fst>=8&!is.na(HE_glu)&!is.na(HE_HbA1c)&ho_incm5%in%1:5&DE1_dg%in%0:1&DE1_31%in%c(0,1,8)&DE1_32%in%c(0,1,8))
+  r$q <- r$ho_incm5; r$sex_f <- factor(r$sex,levels=c(2,1),labels=c('Female','Male')); r$yr <- factor(r$year)
+  r$u <- r$DE1_dg%in%0; r$dxtr <- with(r,DE1_dg%in%1|DE1_31%in%1|DE1_32%in%1)
+  r$fp <- with(r,!is.na(HE_glu)&HE_glu>=126); r$hb <- with(r,!is.na(HE_HbA1c)&HE_HbA1c>=6.5)
+  r$hbc <- with(r,!is.na(HE_HbA1c)&ifelse(year>=2022,1.034*HE_HbA1c-.0448,HE_HbA1c)>=6.5)
+  r$h <- factor(r$kstrata); r$j <- interaction(r$h,r$psu,drop=TRUE)
+  J <- nlevels(r$j); frame <- r[match(levels(r$j),as.character(r$j)),]; h <- as.integer(factor(frame$h)); nh <- as.numeric(table(h)); df <- J-length(nh); crit <- qt(.975,df)
+  stopifnot(nrow(raw)==42750L,nrow(r)==41734L,sum(r$ok)==28928L,J==1140L,length(nh)==54L,all(nh>1))
+  stopifnot(sum(r$ok&r$u&r$fp)==881,sum(r$ok&r$u&r$hb)==1032,sum(r$ok&r$u&(r$fp|r$hb))==1350)
+  agg <- function(idx,x) { x <- as.matrix(x); z <- matrix(0,J,ncol(x)); s <- rowsum(x,as.integer(r$j[idx]),reorder=FALSE);z[as.integer(rownames(s)),] <- s;z }
+  V <- function(z) { z <- as.matrix(z); means <- rowsum(z,h,reorder=TRUE)/nh;zz <- (z-means[h,,drop=FALSE])*sqrt(nh[h]/(nh[h]-1));crossprod(zz) }
+  ci <- function(x,z,log=FALSE) { se <- sqrt(max(0,V(z)[1,1]));o <- c(x,x-crit*se,x+crit*se);if(log) exp(o) else o }
+  trip <- function(a,m=100) setNames(as.list(ci(a$v,a$z)*m),c('estimate','low','high'))
+  ratio <- function(d,y) { stopifnot(nrow(d)>0,!anyNA(y));w <- d$w/sum(d$w);p <- sum(w*y);list(v=p,z=agg(d$idx,w*(y-p))) }
+  fit <- function(d,form) { d <- droplevels(d);g <- glm(as.formula(paste('y~',form)),data=d,weights=w/mean(w),family=quasibinomial(),na.action=na.fail);X <- model.matrix(g);p <- fitted(g); b <- coef(g);stopifnot(g$converged,!anyNA(b)); bread <- solve(crossprod(X,X*(d$w*p*(1-p))));B <- agg(d$idx,X*(d$w*(d$y-p)))%*%bread;colnames(B) <- names(b);list(g=g,b=b,B=B,d=d) }
+  pred <- function(m,ref,...) { dd <- ref; for(n in names(list(...))) { v <- list(...)[[n]];if(is.factor(dd[[n]])) dd[[n]] <- factor(rep(v,nrow(dd)),levels=levels(dd[[n]])) else dd[[n]] <- rep(v,nrow(dd)) };X <- model.matrix(delete.response(terms(m$g)),dd,contrasts.arg=m$g$contrasts,xlev=m$g$xlevels);X <- X[,names(m$b),drop=FALSE];p <- plogis(drop(X%*%m$b));w <- ref$w/sum(ref$w);v <- sum(w*p);G <- colSums(X*(w*p*(1-p)));list(v=v,z=m$B%*%G+agg(ref$idx,w*(p-v))) }
+  OR <- function(m,k) { b <- m$b[k];z <- m$B[,k,drop=FALSE];a <- ci(b,z,TRUE);setNames(as.list(c(a,2*pt(-abs(b/sqrt(V(z)[1,1])),df))),c('OR','low','high','p')) }
+  wald <- function(b,z) { S <- V(z); k <- length(b);stopifnot(qr(S)$rank==k);pf(drop(crossprod(b,solve(S,b)))/k,k,df,lower.tail=FALSE) }
+  contrast <- function(m,k) wald(m$b[k],m$B[,k,drop=FALSE])
+  rdrr <- function(a,b) { rd <- ci(b$v-a$v,b$z-a$z)*100;rr <- ci(log(b$v/a$v),b$z/b$v-a$z/a$v,TRUE);setNames(as.list(c(rd,rr)),c('RD','RD_low','RD_high','RR','RR_low','RR_high')) }
+  row <- function(...) as.data.frame(list(...),check.names=FALSE);pref <- function(a,s) setNames(a,paste0(s,names(a)))
+  
+  # Equally spaced (rounded to whole ages) five-knot sensitivity, fixed before looking at its result.
+  r$age_scaled <- (r$age-30)/10
+  basis <- function(knots,prefix){k <- (knots-30)/10; last <- tail(k,1); pen <- tail(k,2)[1]; D <- function(x)(pmax(r$age_scaled-x,0)^3-pmax(r$age_scaled-last,0)^3)/(last-x); for(i in seq_len(length(k)-2))r[[paste0(prefix,i)]] <<- D(k[i])-D(pen)}
+  basis(c(30,49,64,80),'nl4_');basis(c(30,42,55,68,80),'nl5_')
+  r$a <- cut(r$age,c(30,40,50,60,70,Inf),right=FALSE)
+  forms <- c(linear='factor(q)+age_scaled+sex_f+yr',grouped='factor(q)+a+sex_f+yr',spline4='factor(q)+age_scaled+nl4_1+nl4_2+sex_f+yr',spline5='factor(q)+age_scaled+nl5_1+nl5_2+nl5_3+sex_f+yr',spline4_sex='factor(q)+(age_scaled+nl4_1+nl4_2)*sex_f+yr')
+  scenarios <- list(original_all=list(mask=r$ok,hb=r$hb),converted_all=list(mask=r$ok,hb=r$hbc),`2019_2021`=list(mask=r$ok&r$year<=2021,hb=r$hb),`2022_2024`=list(mask=r$ok&r$year>=2022,hb=r$hb),`2022_2024_converted`=list(mask=r$ok&r$year>=2022,hb=r$hbc))
+  rows <- margins <- profiles <- tests <- list(); has_survey <- requireNamespace('survey',quietly=TRUE)
+  stopifnot(has_survey)
+  if(has_survey)options(survey.lonely.psu='adjust')
+  for(s in names(scenarios)){
+   sc <- scenarios[[s]]; d0 <- r[sc$mask,];d0$hb_s <- sc$hb[sc$mask];d0$pattern <- ifelse(d0$fp&d0$hb_s,'Both',ifelse(d0$fp,'FPG-only',ifelse(d0$hb_s,'HbA1c-only','Neither')))
+   groups <- c('FPG-only','HbA1c-only','Both'); vals <- list(age=c(30,40,50,60,70),sex=c(1,2),income=1:5)
+   for(v in names(vals)){
+    # direct ratio profile estimates and full joint design-based Wald comparison
+    pp <- list()
+    for(p in groups){a <- d0[d0$u&d0$pattern==p,]; pp[[p]] <- list();for(lev in vals[[v]]){
+     y <- switch(v,age=a$age>=lev & (if(lev==70)TRUE else a$age<lev+10),sex=a$sex==lev,income=a$q==lev)
+     z <- ratio(a,y); pp[[p]][[as.character(lev)]] <- z; profiles[[length(profiles)+1]] <- do.call(row,c(list(scenario=s,pattern=p,n=nrow(a),variable=v,level=lev,count=sum(y)),setNames(trip(z),c('pct','low','high'))))
+    }}
+    pairs <- lapply(groups[-1],function(p)lapply(head(as.character(vals[[v]]),-1),function(lev){a<-pp[[p]][[lev]];b<-pp[[groups[1]]][[lev]];list(v=a$v-b$v,z=a$z-b$z)}));flat<-do.call(c,pairs);bb<-vapply(flat,function(x)x$v,numeric(1));zz<-do.call(cbind,lapply(flat,function(x)x$z));wp<-wald(bb,zz)
+    rp<-NA_real_;if(has_survey){dy<-r;dy$domain<-FALSE;dy$domain[d0$idx]<-d0$u&d0$pattern!='Neither';dy$pat<-NA_character_;dy$pat[d0$idx]<-d0$pattern;dy$cat<-switch(v,age=as.character(cut(dy$age,c(30,40,50,60,70,Inf),right=FALSE)),sex=as.character(dy$sex),income=as.character(dy$q));ds<-survey::svydesign(ids=~j,strata=~h,weights=~w,data=dy,nest=TRUE);ds<-subset(ds,domain);rp<-survey::svychisq(~pat+cat,ds,statistic='F')$p.value}
+    tests[[length(tests)+1]] <- row(scenario=s,variable=v,Wald_p=wp,RaoScott_p=rp)
+   }
+   for(k in c('FPG','HbA1c','Either')){
+    lab<-switch(k,FPG=d0$fp,HbA1c=d0$hb_s,Either=d0$fp|d0$hb_s)
+    for(e in c('Undiagnosed',if(s=='original_all')'Prevalence')){
+     d<-d0;d$y<-as.integer(if(e=='Undiagnosed')d$u&lab else lab|d$dxtr)
+     use<-if(s=='original_all'&&e=='Undiagnosed')names(forms) else 'spline4'
+     for(mn in use){m<-fit(d,forms[[mn]]);a<-lapply(1:5,function(q)pred(m,d,q=q));cr<-trip(ratio(d,d$y));rows[[length(rows)+1]]<-do.call(row,c(list(scenario=s,endpoint=e,criterion=k,model=mn,n=nrow(d),cases=sum(d$y)),setNames(cr,c('weighted_pct','weighted_low','weighted_high')),list(Q1=100*a[[1]]$v,Q5=100*a[[5]]$v),rdrr(a[[1]],a[[5]])))
+      for(q in 1:5)margins[[length(margins)+1]]<-do.call(row,c(list(scenario=s,endpoint=e,criterion=k,model=mn,q=q),trip(a[[q]])))
+      if(has_survey){dy<-r;dy$y<-0;dy$y[d$idx]<-d$y;dy$domain<-seq_len(nrow(dy))%in%d$idx;ds<-survey::svydesign(ids=~j,strata=~h,weights=~w,data=dy,nest=TRUE);sg<-survey::svyglm(as.formula(paste('y~',forms[[mn]])),subset(ds,domain),family=quasibinomial());stopifnot(max(abs(coef(sg)[names(m$b)]-m$b))<1e-5)}
+     }
+    }
+   }
+  }
+  res<-do.call(rbind,rows); base<-subset(res,scenario=='original_all'&endpoint=='Undiagnosed'&model=='spline4');stopifnot(all(abs(base$RD-c(-1.41,-1.46,-1.64))<.006),all(abs(base$RD_low-c(-2.31,-2.39,-2.67))<.006),all(abs(base$RD_high-c(-.51,-.53,-.61))<.006))
+  list(additional_estimates=res, quintile_margins=do.call(rbind,margins),
+       positive_profiles=do.call(rbind,profiles), profile_tests=do.call(rbind,tests))
+}
+message("Running post hoc conversion, prevalence and flexible age-model analyses...")
+extra <- run_sensitivity(input)
+stopifnot(identical(vapply(extra,nrow,integer(1)),c(additional_estimates=30L,quintile_margins=150L,positive_profiles=180L,profile_tests=15L)))
+for (nm in names(extra)) stopifnot(!anyNA(extra[[nm]]), !anyDuplicated(extra[[nm]]))
+# Aggregate numerical fixtures are used for validation only, not estimation.
+expected_reference <- list(
+  additional_estimates=read.csv(text=paste(c(
+    "scenario,endpoint,criterion,model,n,cases,weighted_pct,weighted_low,weighted_high,Q1,Q5,RD,RD_low,RD_high,RR,RR_low,RR_high",
+    "original_all,Undiagnosed,FPG,linear,28928,881,2.99357163470934,2.7643968648218,3.22274640459688,3.09993097806073,2.60278312843056,-0.497147849630172,-1.29919033090786,0.304894631647517,0.839626155179371,0.637705887345867,1.10548153067143",
+    "original_all,Undiagnosed,FPG,grouped,28928,881,2.99357163470934,2.7643968648218,3.22274640459688,3.84215837719802,2.35163179388998,-1.49052658330804,-2.38796323965043,-0.593089926965653,0.612060087852224,0.468123834182751,0.800253103531201",
+    "original_all,Undiagnosed,FPG,spline4,28928,881,2.99357163470934,2.7643968648218,3.22274640459688,3.79550576233137,2.38430708828517,-1.41119867404619,-2.3094838892108,-0.512913458881583,0.628192192974205,0.479641447189786,0.822750897833886",
+    "original_all,Undiagnosed,FPG,spline5,28928,881,2.99357163470934,2.7643968648218,3.22274640459688,3.79527479798203,2.35232888321695,-1.44294591476508,-2.34291649817029,-0.542975331359869,0.619804627709092,0.472615484359496,0.812833665511891",
+    "original_all,Undiagnosed,FPG,spline4_sex,28928,881,2.99357163470934,2.7643968648218,3.22274640459688,3.7879020030449,2.38566982034041,-1.40223218270448,-2.29941222034384,-0.505052145065124,0.629812972569696,0.480692936365928,0.825192863069483",
+    "original_all,Prevalence,FPG,spline4,28928,4712,14.4690091326982,13.9626637872755,14.975354478121,17.1229469674105,12.5834743009081,-4.53947266650244,-6.20038924793914,-2.87855608506574,0.734889521345697,0.657923452450412,0.820859336404964",
+    "original_all,Undiagnosed,HbA1c,linear,28928,1032,3.24119843086635,3.00217234235967,3.48022451937304,3.65152144668608,2.84177588612708,-0.809745560558997,-1.67761320083075,0.0581220797127604,0.778244336673997,0.598635939004095,1.01174053895385",
+    "original_all,Undiagnosed,HbA1c,grouped,28928,1032,3.24119843086635,3.00217234235967,3.48022451937304,4.15621270490432,2.65712889740193,-1.49908380750239,-2.41970340986631,-0.578464205138463,0.639314945134191,0.493617043064873,0.828017599502166",
+    "original_all,Undiagnosed,HbA1c,spline4,28928,1032,3.24119843086635,3.00217234235967,3.48022451937304,4.1276502581399,2.66948350557853,-1.45816675256137,-2.38510823756328,-0.531225267559464,0.646731999716836,0.498336181607605,0.839317502711616",
+    "original_all,Undiagnosed,HbA1c,spline5,28928,1032,3.24119843086635,3.00217234235967,3.48022451937304,4.13548757677061,2.65125249530418,-1.48423508146643,-2.41502836261797,-0.553441800314898,0.641097922817249,0.493354360458649,0.833085870080275",
+    "original_all,Undiagnosed,HbA1c,spline4_sex,28928,1032,3.24119843086635,3.00217234235967,3.48022451937304,4.0417442414698,2.68499731201601,-1.35674692945379,-2.27659524188432,-0.436898617023269,0.664316481104107,0.511047861361645,0.863551969263099",
+    "original_all,Prevalence,HbA1c,spline4,28928,4863,14.7166359288553,14.204016798886,15.2292550588245,17.4383986207383,12.9370333845409,-4.50136523619741,-6.19848015411633,-2.8042503182785,0.741870493151576,0.663948790441045,0.828937165836788",
+    "original_all,Undiagnosed,Either,linear,28928,1350,4.34063626821551,4.06627121760437,4.61500131882664,4.51407199739228,3.75871636109167,-0.755355636300605,-1.70910995373258,0.198398681131365,0.832666462400918,0.663979463513688,1.04420915963008",
+    "original_all,Undiagnosed,Either,grouped,28928,1350,4.34063626821551,4.06627121760437,4.61500131882664,5.21763961753833,3.48134693741914,-1.73629268011918,-2.75911474493479,-0.713470615303576,0.667226407457715,0.533522912058396,0.834436663818855",
+    "original_all,Undiagnosed,Either,spline4,28928,1350,4.34063626821551,4.06627121760437,4.61500131882664,5.15991428810378,3.51644547691814,-1.64346881118564,-2.67463574743798,-0.61230187493331,0.681493001739453,0.54348271780582,0.854549181057468",
+    "original_all,Undiagnosed,Either,spline5,28928,1350,4.34063626821551,4.06627121760437,4.61500131882664,5.1680588443255,3.47404347677103,-1.69401536755447,-2.7300875218639,-0.657943213245044,0.672214380953791,0.535191871775631,0.844318080657486",
+    "original_all,Undiagnosed,Either,spline4_sex,28928,1350,4.34063626821551,4.06627121760437,4.61500131882664,5.07323913327433,3.52411982180182,-1.54911931147251,-2.57339527939733,-0.524843343547681,0.694648868153651,0.553249176778061,0.872187560833408",
+    "original_all,Prevalence,Either,spline4,28928,5181,15.8160737662044,15.2874422996629,16.3447052327459,18.5379734341774,13.7606830094977,-4.77729042467974,-6.51361683208066,-3.04096401727882,0.742297050880863,0.667275104762946,0.825753737571513",
+    "converted_all,Undiagnosed,FPG,spline4,28928,881,2.99357163470934,2.7643968648218,3.22274640459688,3.79550576233137,2.38430708828517,-1.41119867404619,-2.3094838892108,-0.512913458881583,0.628192192974205,0.479641447189786,0.822750897833886",
+    "converted_all,Undiagnosed,HbA1c,spline4,28928,1126,3.53030131963988,3.28237972287233,3.77822291640743,4.18857001143464,3.05758847943475,-1.13098153199989,-2.08955808345259,-0.172404980547195,0.729983853937655,0.564904393468243,0.943303739838287",
+    "converted_all,Undiagnosed,Either,spline4,28928,1422,4.56121125330216,4.28182802900456,4.84059447759977,5.20972680659103,3.77498432172334,-1.43474248486769,-2.48603489653196,-0.383450073203427,0.724603124476212,0.578629791804395,0.907401754001255",
+    "2019_2021,Undiagnosed,FPG,spline4,14684,497,3.31620083134095,2.98769103916673,3.64471062351517,5.21952533926233,2.64147430424192,-2.57805103502042,-4.03346690662814,-1.1226351634127,0.506075578246974,0.362310202996756,0.706887326880777",
+    "2019_2021,Undiagnosed,HbA1c,spline4,14684,672,4.15454872260528,3.78306914998489,4.52602829522568,5.83897990205114,3.39206146732291,-2.44691843472822,-3.97817567632471,-0.915661193131736,0.580933917263756,0.424489446759875,0.795035586404863",
+    "2019_2021,Undiagnosed,Either,spline4,14684,827,5.19917781751633,4.78587839801106,5.61247723702161,6.96875017527012,4.19693685585374,-2.77181331941638,-4.40296695824034,-1.14065968059242,0.602251013495553,0.457897249506322,0.792112823668344",
+    "2022_2024,Undiagnosed,FPG,spline4,14244,384,2.67720001740522,2.35783709304368,2.99656294176676,2.38682479425537,2.13704682356328,-0.249777970692095,-1.29177780476281,0.792221863378617,0.895351359139027,0.569832111140411,1.40682499395786",
+    "2022_2024,Undiagnosed,HbA1c,spline4,14244,360,2.34556309476074,2.04622213595821,2.64490405356327,2.49346860340184,1.97144532744581,-0.52202327595603,-1.57218869192322,0.528142140011155,0.790643734096418,0.499293570360266,1.25200393390781",
+    "2022_2024,Undiagnosed,Either,spline4,14244,523,3.49874662738045,3.139584915845,3.85790833891591,3.39230018994056,2.85005575109619,-0.542244438844373,-1.79333020767914,0.70884132999039,0.840154347055626,0.567847697603754,1.24304338972422",
+    "2022_2024_converted,Undiagnosed,FPG,spline4,14244,384,2.67720001740522,2.35783709304368,2.99656294176676,2.38682479425537,2.13704682356328,-0.249777970692095,-1.29177780476281,0.792221863378617,0.895351359139027,0.569832111140411,1.40682499395786",
+    "2022_2024_converted,Undiagnosed,HbA1c,spline4,14244,454,2.91816155505569,2.59093263516389,3.24539047494748,2.67100779578858,2.75657474650579,0.0855669507172006,-1.075795393497,1.2469292949314,1.03203545525105,0.671933603378007,1.58512266024603",
+    "2022_2024_converted,Undiagnosed,Either,spline4,14244,595,3.9356184185134,3.56103459544288,4.31020224158391,3.53593949727964,3.36856235892682,-0.167377138352819,-1.48178644656416,1.14703216985852,0.95266402649661,0.652408246880438,1.3911055718875"
+  ),collapse="\n"),check.names=FALSE,stringsAsFactors=FALSE),
+  quintile_margins=read.csv(text=paste(c(
+    "scenario,endpoint,criterion,model,q,estimate,low,high",
+    "original_all,Undiagnosed,FPG,linear,1,3.09993097806073,2.45696956465659,3.74289239146487",
+    "original_all,Undiagnosed,FPG,linear,2,3.40914001315579,2.83173186137844,3.98654816493314",
+    "original_all,Undiagnosed,FPG,linear,3,3.12429564671298,2.61991489663001,3.62867639679595",
+    "original_all,Undiagnosed,FPG,linear,4,2.94390385607366,2.44937419299584,3.43843351915148",
+    "original_all,Undiagnosed,FPG,linear,5,2.60278312843056,2.18364242811067,3.02192382875044",
+    "original_all,Undiagnosed,FPG,grouped,1,3.84215837719802,3.05011607556063,4.6342006788354",
+    "original_all,Undiagnosed,FPG,grouped,2,3.68122851594643,3.06669754843171,4.29575948346114",
+    "original_all,Undiagnosed,FPG,grouped,3,3.09662818860186,2.5950772854315,3.59817909177222",
+    "original_all,Undiagnosed,FPG,grouped,4,2.83433106066049,2.35769292213025,3.31096919919073",
+    "original_all,Undiagnosed,FPG,grouped,5,2.35163179388998,1.98029004441719,2.72297354336277",
+    "original_all,Undiagnosed,FPG,spline4,1,3.79550576233137,3.00562609694867,4.58538542771406",
+    "original_all,Undiagnosed,FPG,spline4,2,3.64421738140485,3.03095270587124,4.25748205693846",
+    "original_all,Undiagnosed,FPG,spline4,3,3.08586994407737,2.58668649241122,3.58505339574352",
+    "original_all,Undiagnosed,FPG,spline4,4,2.83222536338392,2.35580098630195,3.30864974046588",
+    "original_all,Undiagnosed,FPG,spline4,5,2.38430708828517,2.00794684245409,2.76066733411626",
+    "original_all,Undiagnosed,FPG,spline5,1,3.79527479798203,3.00342200841959,4.58712758754447",
+    "original_all,Undiagnosed,FPG,spline5,2,3.68708091511525,3.06503761251927,4.30912421771122",
+    "original_all,Undiagnosed,FPG,spline5,3,3.10779439619652,2.60301845770074,3.61257033469229",
+    "original_all,Undiagnosed,FPG,spline5,4,2.83647562935005,2.35876652496226,3.31418473373784",
+    "original_all,Undiagnosed,FPG,spline5,5,2.35232888321695,1.98073682553683,2.72392094089707",
+    "original_all,Undiagnosed,FPG,spline4_sex,1,3.7879020030449,3.00176048943665,4.57404351665314",
+    "original_all,Undiagnosed,FPG,spline4_sex,2,3.64324272454488,3.02852040842278,4.25796504066698",
+    "original_all,Undiagnosed,FPG,spline4_sex,3,3.08665176533962,2.58705023025619,3.58625330042305",
+    "original_all,Undiagnosed,FPG,spline4_sex,4,2.83260468338513,2.35669520196502,3.30851416480525",
+    "original_all,Undiagnosed,FPG,spline4_sex,5,2.38566982034041,2.0085949688513,2.76274467182953",
+    "original_all,Prevalence,FPG,spline4,1,17.1229469674105,15.8289839677506,18.4169099670704",
+    "original_all,Prevalence,FPG,spline4,2,15.2838781853088,14.2449738675015,16.322782503116",
+    "original_all,Prevalence,FPG,spline4,3,14.9455728761732,13.9209853444578,15.9701604078886",
+    "original_all,Prevalence,FPG,spline4,4,13.3973263830341,12.4074484308866,14.3872043351817",
+    "original_all,Prevalence,FPG,spline4,5,12.5834743009081,11.6381093044292,13.5288392973869",
+    "original_all,Undiagnosed,HbA1c,linear,1,3.65152144668608,2.9773194193955,4.32572347397666",
+    "original_all,Undiagnosed,HbA1c,linear,2,3.74097562497603,3.18055411148916,4.30139713846291",
+    "original_all,Undiagnosed,HbA1c,linear,3,3.3371043831112,2.80930909472302,3.86489967149937",
+    "original_all,Undiagnosed,HbA1c,linear,4,2.90288745971821,2.40130774209759,3.40446717733883",
+    "original_all,Undiagnosed,HbA1c,linear,5,2.84177588612708,2.37525656819884,3.30829520405532",
+    "original_all,Undiagnosed,HbA1c,grouped,1,4.15621270490432,3.38583250603464,4.926592903774",
+    "original_all,Undiagnosed,HbA1c,grouped,2,3.90333133865904,3.3198763633849,4.48678631393319",
+    "original_all,Undiagnosed,HbA1c,grouped,3,3.29766921234906,2.77494625001481,3.82039217468331",
+    "original_all,Undiagnosed,HbA1c,grouped,4,2.80985944098477,2.32256156373399,3.29715731823555",
+    "original_all,Undiagnosed,HbA1c,grouped,5,2.65712889740193,2.22518265485824,3.08907513994562",
+    "original_all,Undiagnosed,HbA1c,spline4,1,4.1276502581399,3.35155338623328,4.90374713004653",
+    "original_all,Undiagnosed,HbA1c,spline4,2,3.87801497449173,3.29585667984946,4.46017326913401",
+    "original_all,Undiagnosed,HbA1c,spline4,3,3.30185892478542,2.7784887850328,3.82522906453804",
+    "original_all,Undiagnosed,HbA1c,spline4,4,2.81751978928327,2.32845002991263,3.30658954865391",
+    "original_all,Undiagnosed,HbA1c,spline4,5,2.66948350557853,2.23694394635137,3.10202306480569",
+    "original_all,Undiagnosed,HbA1c,spline5,1,4.13548757677061,3.35721378455756,4.91376136898366",
+    "original_all,Undiagnosed,HbA1c,spline5,2,3.89682363689277,3.30680520851931,4.48684206526624",
+    "original_all,Undiagnosed,HbA1c,spline5,3,3.31089348830147,2.78588340126734,3.8359035753356",
+    "original_all,Undiagnosed,HbA1c,spline5,4,2.81809020412289,2.32871591230883,3.30746449593696",
+    "original_all,Undiagnosed,HbA1c,spline5,5,2.65125249530418,2.22152318682088,3.08098180378748",
+    "original_all,Undiagnosed,HbA1c,spline4_sex,1,4.0417442414698,3.27923506073887,4.80425342220073",
+    "original_all,Undiagnosed,HbA1c,spline4_sex,2,3.87924159203979,3.29856281876197,4.45992036531761",
+    "original_all,Undiagnosed,HbA1c,spline4_sex,3,3.31484435649823,2.78943347295762,3.84025524003883",
+    "original_all,Undiagnosed,HbA1c,spline4_sex,4,2.8230573896213,2.33226886024399,3.3138459189986",
+    "original_all,Undiagnosed,HbA1c,spline4_sex,5,2.68499731201601,2.24989241984036,3.12010220419166",
+    "original_all,Prevalence,HbA1c,spline4,1,17.4383986207383,16.1330755036685,18.7437217378081",
+    "original_all,Prevalence,HbA1c,spline4,2,15.5531413565273,14.5222362665739,16.5840464464808",
+    "original_all,Prevalence,HbA1c,spline4,3,15.1724119148843,14.1229882199105,16.2218356098581",
+    "original_all,Prevalence,HbA1c,spline4,4,13.3762121384952,12.362907324371,14.3895169526194",
+    "original_all,Prevalence,HbA1c,spline4,5,12.9370333845409,11.9518170934939,13.9222496755879",
+    "original_all,Undiagnosed,Either,linear,1,4.51407199739228,3.76907220106481,5.25907179371975",
+    "original_all,Undiagnosed,Either,linear,2,5.14173965136877,4.46538495849957,5.81809434423797",
+    "original_all,Undiagnosed,Either,linear,3,4.385865103378,3.79596560372481,4.9757646030312",
+    "original_all,Undiagnosed,Either,linear,4,4.18473474848002,3.58913924258067,4.78033025437938",
+    "original_all,Undiagnosed,Either,linear,5,3.75871636109167,3.2462780445709,4.27115467761245",
+    "original_all,Undiagnosed,Either,grouped,1,5.21763961753833,4.35458306747978,6.08069616759687",
+    "original_all,Undiagnosed,Either,grouped,2,5.39977062266853,4.69344539810926,6.10609584722781",
+    "original_all,Undiagnosed,Either,grouped,3,4.34034034674845,3.75519779140506,4.92548290209185",
+    "original_all,Undiagnosed,Either,grouped,4,4.05127227723941,3.47362993528066,4.62891461919816",
+    "original_all,Undiagnosed,Either,grouped,5,3.48134693741914,3.01151101021084,3.95118286462745",
+    "original_all,Undiagnosed,Either,spline4,1,5.15991428810378,4.29302724456093,6.02680133164664",
+    "original_all,Undiagnosed,Either,spline4,2,5.35704706649185,4.65236948500636,6.06172464797734",
+    "original_all,Undiagnosed,Either,spline4,3,4.33853363876118,3.75355405306243,4.92351322445992",
+    "original_all,Undiagnosed,Either,spline4,4,4.05673211304205,3.47795159958898,4.63551262649512",
+    "original_all,Undiagnosed,Either,spline4,5,3.51644547691814,3.04208438821638,3.9908065656199",
+    "original_all,Undiagnosed,Either,spline5,1,5.1680588443255,4.29788003875789,6.03823764989311",
+    "original_all,Undiagnosed,Either,spline5,2,5.40690849989641,4.69272335054697,6.12109364924585",
+    "original_all,Undiagnosed,Either,spline5,3,4.36242538516871,3.77397634733029,4.95087442300712",
+    "original_all,Undiagnosed,Either,spline5,4,4.05939071871988,3.47959493341484,4.63918650402492",
+    "original_all,Undiagnosed,Either,spline5,5,3.47404347677103,3.00410263030996,3.9439843232321",
+    "original_all,Undiagnosed,Either,spline4_sex,1,5.07323913327433,4.21923800806401,5.92724025848464",
+    "original_all,Undiagnosed,Either,spline4_sex,2,5.37597170742557,4.67110152519518,6.08084188965596",
+    "original_all,Undiagnosed,Either,spline4_sex,3,4.35184538430315,3.76504960232734,4.93864116627897",
+    "original_all,Undiagnosed,Either,spline4_sex,4,4.06169126933639,3.48165670296234,4.64172583571044",
+    "original_all,Undiagnosed,Either,spline4_sex,5,3.52411982180182,3.04790154558252,4.00033809802112",
+    "original_all,Prevalence,Either,spline4,1,18.5379734341774,17.1957078964973,19.8802389718575",
+    "original_all,Prevalence,Either,spline4,2,17.0081236202837,15.9267988641426,18.0894483764247",
+    "original_all,Prevalence,Either,spline4,3,16.2047123962752,15.1261454811623,17.2832793113882",
+    "original_all,Prevalence,Either,spline4,4,14.6345879399021,13.5917229731316,15.6774529066726",
+    "original_all,Prevalence,Either,spline4,5,13.7606830094977,12.76326304207,14.7581029769253",
+    "converted_all,Undiagnosed,FPG,spline4,1,3.79550576233137,3.00562609694867,4.58538542771406",
+    "converted_all,Undiagnosed,FPG,spline4,2,3.64421738140485,3.03095270587124,4.25748205693846",
+    "converted_all,Undiagnosed,FPG,spline4,3,3.08586994407737,2.58668649241122,3.58505339574352",
+    "converted_all,Undiagnosed,FPG,spline4,4,2.83222536338392,2.35580098630195,3.30864974046588",
+    "converted_all,Undiagnosed,FPG,spline4,5,2.38430708828517,2.00794684245409,2.76066733411626",
+    "converted_all,Undiagnosed,HbA1c,spline4,1,4.18857001143464,3.41689129737038,4.9602487254989",
+    "converted_all,Undiagnosed,HbA1c,spline4,2,4.17254241853176,3.56746581906646,4.77761901799706",
+    "converted_all,Undiagnosed,HbA1c,spline4,3,3.55528871268268,3.01863244712523,4.09194497824012",
+    "converted_all,Undiagnosed,HbA1c,spline4,4,3.13612241699137,2.62355480135861,3.64869003262413",
+    "converted_all,Undiagnosed,HbA1c,spline4,5,3.05758847943475,2.58207423769346,3.53310272117603",
+    "converted_all,Undiagnosed,Either,spline4,1,5.20972680659103,4.34584035534402,6.07361325783805",
+    "converted_all,Undiagnosed,Either,spline4,2,5.61594583608384,4.89351693099934,6.33837474116835",
+    "converted_all,Undiagnosed,Either,spline4,3,4.54098239918606,3.94808878566317,5.13387601270896",
+    "converted_all,Undiagnosed,Either,spline4,4,4.2933226675143,3.70055826754192,4.88608706748668",
+    "converted_all,Undiagnosed,Either,spline4,5,3.77498432172334,3.27346929888666,4.27649934456002",
+    "2019_2021,Undiagnosed,FPG,spline4,1,5.21952533926233,3.8958655582355,6.54318512028917",
+    "2019_2021,Undiagnosed,FPG,spline4,2,4.045971525347,3.15775613428898,4.93418691640503",
+    "2019_2021,Undiagnosed,FPG,spline4,3,3.47098539259179,2.75996855556047,4.1820022296231",
+    "2019_2021,Undiagnosed,FPG,spline4,4,2.62913588474778,1.96404201631423,3.29422975318133",
+    "2019_2021,Undiagnosed,FPG,spline4,5,2.64147430424192,2.09928235361748,3.18366625486635",
+    "2019_2021,Undiagnosed,HbA1c,spline4,1,5.83897990205114,4.53373560662118,7.14422419748109",
+    "2019_2021,Undiagnosed,HbA1c,spline4,2,4.99906993332755,4.06779316806348,5.93034669859162",
+    "2019_2021,Undiagnosed,HbA1c,spline4,3,3.88257704241814,3.10666929326182,4.65848479157447",
+    "2019_2021,Undiagnosed,HbA1c,spline4,4,3.66686090056767,2.89295284997333,4.44076895116201",
+    "2019_2021,Undiagnosed,HbA1c,spline4,5,3.39206146732291,2.72717369244567,4.05694924220015",
+    "2019_2021,Undiagnosed,Either,spline4,1,6.96875017527012,5.56296896857684,8.3745313819634",
+    "2019_2021,Undiagnosed,Either,spline4,2,6.35631527131015,5.2852317218665,7.42739882075379",
+    "2019_2021,Undiagnosed,Either,spline4,3,5.13388009604839,4.2913902920933,5.97636990000347",
+    "2019_2021,Undiagnosed,Either,spline4,4,4.5240602199015,3.65044525934306,5.39767518045993",
+    "2019_2021,Undiagnosed,Either,spline4,5,4.19693685585374,3.49908749530281,4.89478621640467",
+    "2022_2024,Undiagnosed,FPG,spline4,1,2.38682479425537,1.53412838274956,3.23952120576118",
+    "2022_2024,Undiagnosed,FPG,spline4,2,3.2408334214696,2.39274652267853,4.08892032026067",
+    "2022_2024,Undiagnosed,FPG,spline4,3,2.70834901025196,2.00733765275481,3.4093603677491",
+    "2022_2024,Undiagnosed,FPG,spline4,4,3.0436973912585,2.36225148566979,3.7251432968472",
+    "2022_2024,Undiagnosed,FPG,spline4,5,2.13704682356328,1.61501740504188,2.65907624208467",
+    "2022_2024,Undiagnosed,HbA1c,spline4,1,2.49346860340184,1.65824064547378,3.3286965613299",
+    "2022_2024,Undiagnosed,HbA1c,spline4,2,2.77086216773,2.0706874731069,3.4710368623531",
+    "2022_2024,Undiagnosed,HbA1c,spline4,3,2.73706854930611,2.03480227052257,3.43933482808965",
+    "2022_2024,Undiagnosed,HbA1c,spline4,4,1.98256358835319,1.37918020352416,2.58594697318222",
+    "2022_2024,Undiagnosed,HbA1c,spline4,5,1.97144532744581,1.41562802543883,2.5272626294528",
+    "2022_2024,Undiagnosed,Either,spline4,1,3.39230018994056,2.39303493593864,4.39156544394249",
+    "2022_2024,Undiagnosed,Either,spline4,2,4.37877719340475,3.45726890174327,5.30028548506622",
+    "2022_2024,Undiagnosed,Either,spline4,3,3.56118265658783,2.74922271861522,4.37314259456044",
+    "2022_2024,Undiagnosed,Either,spline4,4,3.59756901412709,2.83828681246823,4.35685121578595",
+    "2022_2024,Undiagnosed,Either,spline4,5,2.85005575109619,2.20964910203548,3.49046240015691",
+    "2022_2024_converted,Undiagnosed,FPG,spline4,1,2.38682479425537,1.53412838274956,3.23952120576118",
+    "2022_2024_converted,Undiagnosed,FPG,spline4,2,3.2408334214696,2.39274652267853,4.08892032026067",
+    "2022_2024_converted,Undiagnosed,FPG,spline4,3,2.70834901025196,2.00733765275481,3.4093603677491",
+    "2022_2024_converted,Undiagnosed,FPG,spline4,4,3.0436973912585,2.36225148566979,3.7251432968472",
+    "2022_2024_converted,Undiagnosed,FPG,spline4,5,2.13704682356328,1.61501740504188,2.65907624208467",
+    "2022_2024_converted,Undiagnosed,HbA1c,spline4,1,2.67100779578858,1.84403588110651,3.49797971047066",
+    "2022_2024_converted,Undiagnosed,HbA1c,spline4,2,3.34542760087489,2.57551262084885,4.11534258090093",
+    "2022_2024_converted,Undiagnosed,HbA1c,spline4,3,3.24134380462254,2.50079633405293,3.98189127519215",
+    "2022_2024_converted,Undiagnosed,HbA1c,spline4,4,2.62469937258417,1.94623762156978,3.30316112359855",
+    "2022_2024_converted,Undiagnosed,HbA1c,spline4,5,2.75657474650579,2.0662092954156,3.44694019759597",
+    "2022_2024_converted,Undiagnosed,Either,spline4,1,3.53593949727964,2.54593273607641,4.52594625848287",
+    "2022_2024_converted,Undiagnosed,Either,spline4,2,4.87968369486606,3.90936167051489,5.85000571921724",
+    "2022_2024_converted,Undiagnosed,Either,spline4,3,3.95959729722564,3.12547674988115,4.79371784457013",
+    "2022_2024_converted,Undiagnosed,Either,spline4,4,4.07820032198473,3.2753262985352,4.88107434543426",
+    "2022_2024_converted,Undiagnosed,Either,spline4,5,3.36856235892682,2.645861848547,4.09126286930665"
+  ),collapse="\n"),check.names=FALSE,stringsAsFactors=FALSE),
+  positive_profiles=read.csv(text=paste(c(
+    "scenario,pattern,n,variable,level,count,pct,low,high",
+    "original_all,FPG-only,318,age,30,23,10.6972424125861,6.07889741295775,15.3155874122144",
+    "original_all,FPG-only,318,age,40,43,15.8422530789161,10.8422633869292,20.8422427709029",
+    "original_all,FPG-only,318,age,50,90,34.7778827585296,28.4383038400751,41.117461676984",
+    "original_all,FPG-only,318,age,60,94,24.7655847936552,19.705000877489,29.8261687098213",
+    "original_all,FPG-only,318,age,70,68,13.9170369563131,10.2403430958231,17.5937308168032",
+    "original_all,HbA1c-only,469,age,30,16,5.96494487939731,2.86983970255218,9.06005005624244",
+    "original_all,HbA1c-only,469,age,40,44,14.3520503040293,9.98373514562464,18.7203654624339",
+    "original_all,HbA1c-only,469,age,50,79,19.6380759001283,15.2428727903801,24.0332790098766",
+    "original_all,HbA1c-only,469,age,60,136,26.8162078933679,22.0955725476474,31.5368432390884",
+    "original_all,HbA1c-only,469,age,70,194,33.2287210230772,28.637924139945,37.8195179062093",
+    "original_all,Both,563,age,30,31,7.2649176614958,4.41894038916747,10.1108949338241",
+    "original_all,Both,563,age,40,101,22.1744874127264,18.0855327841635,26.2634420412892",
+    "original_all,Both,563,age,50,157,33.9871063801199,29.1900628640397,38.7841498962",
+    "original_all,Both,563,age,60,149,22.7593960175386,19.0352573247236,26.4835347103536",
+    "original_all,Both,563,age,70,125,13.8140925281194,10.9638032178862,16.6643818383525",
+    "original_all,FPG-only,318,sex,1,207,69.2928832399856,63.6118640970085,74.9739023829627",
+    "original_all,FPG-only,318,sex,2,111,30.7071167600144,25.0260976170373,36.3881359029915",
+    "original_all,HbA1c-only,469,sex,1,199,48.942001431549,43.6637856268542,54.2202172362438",
+    "original_all,HbA1c-only,469,sex,2,270,51.057998568451,45.7797827637562,56.3362143731458",
+    "original_all,Both,563,sex,1,343,67.247428618224,62.8044451032411,71.690412133207",
+    "original_all,Both,563,sex,2,220,32.752571381776,28.309587866793,37.1955548967589",
+    "original_all,FPG-only,318,income,1,39,10.0130875040891,6.42608095076632,13.6000940574119",
+    "original_all,FPG-only,318,income,2,73,21.911380087474,16.6275257620624,27.1952344128856",
+    "original_all,FPG-only,318,income,3,61,19.7874444160835,14.7003248491544,24.8745639830127",
+    "original_all,FPG-only,318,income,4,80,27.1755828131318,21.3372594299899,33.0139061962736",
+    "original_all,FPG-only,318,income,5,65,21.1125051792216,15.9883778151366,26.2366325433067",
+    "original_all,HbA1c-only,469,income,1,118,19.4977828766076,15.7121025656189,23.2834631875963",
+    "original_all,HbA1c-only,469,income,2,124,25.2484921934133,20.8137302278933,29.6832541589334",
+    "original_all,HbA1c-only,469,income,3,83,18.4799573252821,14.3350163770396,22.6248982735246",
+    "original_all,HbA1c-only,469,income,4,72,18.6124134212798,13.8906765436299,23.3341502989297",
+    "original_all,HbA1c-only,469,income,5,72,18.1613541834172,13.922073076676,22.4006352901584",
+    "original_all,Both,563,income,1,105,15.4849693897747,12.2600134927764,18.7099252867729",
+    "original_all,Both,563,income,2,123,17.7579543754154,14.3432022983923,21.1727064524385",
+    "original_all,Both,563,income,3,123,22.9673664740073,18.8380721534552,27.0966607945594",
+    "original_all,Both,563,income,4,103,21.1135457615642,17.0050887257068,25.2220027974217",
+    "original_all,Both,563,income,5,109,22.6761639992384,18.453400463578,26.8989275348988",
+    "converted_all,FPG-only,296,age,30,23,11.408322569861,6.51329610312788,16.3033490365941",
+    "converted_all,FPG-only,296,age,40,40,15.5684423746627,10.4250073698808,20.7118773794446",
+    "converted_all,FPG-only,296,age,50,82,33.9006605049692,27.3096479656585,40.4916730442799",
+    "converted_all,FPG-only,296,age,60,86,24.584183139,19.3482085083216,29.8201577696783",
+    "converted_all,FPG-only,296,age,70,65,14.5383914115071,10.6200826092546,18.4567002137596",
+    "converted_all,HbA1c-only,541,age,30,16,5.12564634916699,2.44664895391574,7.80464374441824",
+    "converted_all,HbA1c-only,541,age,40,47,13.5947363386064,9.55422489118084,17.6352477860319",
+    "converted_all,HbA1c-only,541,age,50,98,21.2222653270428,17.0581383633139,25.3863922907717",
+    "converted_all,HbA1c-only,541,age,60,157,26.6278055180142,22.4020784140061,30.8535326220223",
+    "converted_all,HbA1c-only,541,age,70,223,33.4295464671696,29.0982653078506,37.7608276264886",
+    "converted_all,Both,585,age,30,31,7.01125724842794,4.25920237550162,9.76331212135426",
+    "converted_all,Both,585,age,40,104,22.0972145085314,18.0819158599769,26.1125131570859",
+    "converted_all,Both,585,age,50,165,34.4754877360158,29.7152549372131,39.2357205348186",
+    "converted_all,Both,585,age,60,157,22.9247269448304,19.2691965897991,26.5802572998618",
+    "converted_all,Both,585,age,70,128,13.4913135621944,10.7336391580922,16.2489879662967",
+    "converted_all,FPG-only,296,sex,1,191,68.6158622695615,62.6603708342525,74.5713537048704",
+    "converted_all,FPG-only,296,sex,2,105,31.3841377304385,25.4286462951296,37.3396291657475",
+    "converted_all,HbA1c-only,541,sex,1,237,50.0073118003201,45.0898670202025,54.9247565804377",
+    "converted_all,HbA1c-only,541,sex,2,304,49.9926881996799,45.0752434195623,54.9101329797975",
+    "converted_all,Both,585,sex,1,359,67.6744601135535,63.3584493237851,71.9904709033218",
+    "converted_all,Both,585,sex,2,226,32.3255398864465,28.0095290966782,36.6415506762149",
+    "converted_all,FPG-only,296,income,1,38,10.644022928124,6.83185128399982,14.4561945722481",
+    "converted_all,FPG-only,296,income,2,71,22.822526319193,17.2783706086457,28.3666820297404",
+    "converted_all,FPG-only,296,income,3,57,20.1378320726135,14.8026188509844,25.4730452942427",
+    "converted_all,FPG-only,296,income,4,72,27.1170896106974,21.0159035474816,33.2182756739132",
+    "converted_all,FPG-only,296,income,5,58,19.2785290693721,14.2143683852107,24.3426897535335",
+    "converted_all,HbA1c-only,541,income,1,130,18.2734342785591,14.8844865727036,21.6623819844146",
+    "converted_all,HbA1c-only,541,income,2,140,25.0971972748126,20.8950419948923,29.2993525547328",
+    "converted_all,HbA1c-only,541,income,3,97,18.2914223552689,14.5063914908222,22.0764532197156",
+    "converted_all,HbA1c-only,541,income,4,86,18.9688888589576,14.6289216294307,23.3088560884844",
+    "converted_all,HbA1c-only,541,income,5,88,19.3690572324019,15.1571380070725,23.5809764577313",
+    "converted_all,Both,585,income,1,106,14.9625083918155,11.843094045317,18.0819227383141",
+    "converted_all,Both,585,income,2,125,17.424384843905,14.1013869447559,20.7473827430542",
+    "converted_all,Both,585,income,3,127,22.6722919290882,18.652718979043,26.6918648791333",
+    "converted_all,Both,585,income,4,111,21.3559308421941,17.3368429412778,25.3750187431103",
+    "converted_all,Both,585,income,5,116,23.5848839929972,19.3208646217317,27.8489033642626",
+    "2019_2021,FPG-only,155,age,30,13,11.7471207162318,5.31105580111707,18.1831856313466",
+    "2019_2021,FPG-only,155,age,40,25,19.0623225211494,11.335812738144,26.7888323041549",
+    "2019_2021,FPG-only,155,age,50,36,30.1901189954706,21.3405017340337,39.0397362569075",
+    "2019_2021,FPG-only,155,age,60,39,20.5400269069647,13.964357716237,27.1156960976924",
+    "2019_2021,FPG-only,155,age,70,42,18.4604108601835,12.2485617247032,24.6722599956637",
+    "2019_2021,HbA1c-only,330,age,30,12,5.84322295040836,2.3669815376273,9.31946436318942",
+    "2019_2021,HbA1c-only,330,age,40,37,17.5372989170407,11.7309085529169,23.3436892811645",
+    "2019_2021,HbA1c-only,330,age,50,61,21.1690491961784,15.6554959533227,26.6826024390341",
+    "2019_2021,HbA1c-only,330,age,60,93,25.9956898986472,20.1151685021909,31.8762112951035",
+    "2019_2021,HbA1c-only,330,age,70,127,29.4547390377254,24.1000364434068,34.8094416320441",
+    "2019_2021,Both,342,age,30,21,7.53238955068285,3.73863389662477,11.3261452047409",
+    "2019_2021,Both,342,age,40,60,21.4813815019432,16.1700501847067,26.7927128191797",
+    "2019_2021,Both,342,age,50,96,35.8444065068026,29.3492088292131,42.3396041843921",
+    "2019_2021,Both,342,age,60,95,23.5041695263687,18.8314945656718,28.1768444870655",
+    "2019_2021,Both,342,age,70,70,11.6376529142027,8.35763412256079,14.9176717058446",
+    "2019_2021,FPG-only,155,sex,1,101,68.9001469195768,60.5130394674989,77.2872543716547",
+    "2019_2021,FPG-only,155,sex,2,54,31.0998530804232,22.7127456283453,39.4869605325011",
+    "2019_2021,HbA1c-only,330,sex,1,139,48.3978958908163,42.1704239822177,54.6253677994148",
+    "2019_2021,HbA1c-only,330,sex,2,191,51.6021041091837,45.3746322005852,57.8295760177822",
+    "2019_2021,Both,342,sex,1,207,65.9801144897885,60.2894928576474,71.6707361219297",
+    "2019_2021,Both,342,sex,2,135,34.0198855102115,28.3292638780704,39.7105071423526",
+    "2019_2021,FPG-only,155,income,1,25,13.7171354588999,7.94833136546654,19.4859395523332",
+    "2019_2021,FPG-only,155,income,2,38,21.6926869757418,14.5241536781107,28.8612202733729",
+    "2019_2021,FPG-only,155,income,3,34,25.1251438633823,16.8952648266579,33.3550229001067",
+    "2019_2021,FPG-only,155,income,4,30,19.7157958183906,12.5997289468288,26.8318626899525",
+    "2019_2021,FPG-only,155,income,5,28,19.7492378835854,12.2645862365775,27.2338895305933",
+    "2019_2021,HbA1c-only,330,income,1,81,18.2551940458995,13.9852449521699,22.525143139629",
+    "2019_2021,HbA1c-only,330,income,2,84,23.7860663520405,18.6381885870347,28.9339441170463",
+    "2019_2021,HbA1c-only,330,income,3,57,17.6524553126443,12.6668811363095,22.6380294889792",
+    "2019_2021,HbA1c-only,330,income,4,57,21.8692768596484,15.8344667593058,27.904086959991",
+    "2019_2021,HbA1c-only,330,income,5,51,18.4370074297673,13.2705256118191,23.6034892477155",
+    "2019_2021,Both,342,income,1,70,18.103428020615,13.6169754749519,22.5898805662781",
+    "2019_2021,Both,342,income,2,77,18.5345800250295,13.9254666014314,23.1436934486277",
+    "2019_2021,Both,342,income,3,68,21.1709665936965,16.0892219075192,26.2527112798737",
+    "2019_2021,Both,342,income,4,59,19.7286450197636,14.4944063542179,24.9628836853093",
+    "2019_2021,Both,342,income,5,68,22.4623803408954,17.0084003028221,27.9163603789686",
+    "2022_2024,FPG-only,163,age,30,10,9.76464008652083,3.18091459368652,16.3483655793551",
+    "2022_2024,FPG-only,163,age,40,18,12.981879413235,6.5529268741479,19.410831952322",
+    "2022_2024,FPG-only,163,age,50,54,38.8531733345982,29.900828560717,47.8055181084793",
+    "2022_2024,FPG-only,163,age,60,55,28.5191294667531,21.0007105333091,36.0375484001971",
+    "2022_2024,FPG-only,163,age,70,26,9.88117769889291,5.78639210753923,13.9759632902466",
+    "2022_2024,HbA1c-only,139,age,30,4,6.23851929383015,-0.0745727423299786,12.5516113299903",
+    "2022_2024,HbA1c-only,139,age,40,7,7.19308945477504,1.94943013814403,12.436748771406",
+    "2022_2024,HbA1c-only,139,age,50,18,16.1971583394379,9.15636934579705,23.2379473330787",
+    "2022_2024,HbA1c-only,139,age,60,43,28.6603516052023,20.8976196821364,36.4230835282681",
+    "2022_2024,HbA1c-only,139,age,70,67,41.7108813067546,32.970445159953,50.4513174535563",
+    "2022_2024,Both,221,age,30,10,6.87397885308527,2.58287645157617,11.1650812545944",
+    "2022_2024,Both,221,age,40,41,23.1875359229359,16.7957667393376,29.5793051065342",
+    "2022_2024,Both,221,age,50,61,31.2724633550418,24.312982124304,38.2319445857795",
+    "2022_2024,Both,221,age,60,54,21.6708297799325,15.5723973119049,27.76926224796",
+    "2022_2024,Both,221,age,70,55,16.9951920890047,11.908624635029,22.0817595429803",
+    "2022_2024,FPG-only,163,sex,1,106,69.6417492034708,61.933655669846,77.3498427370955",
+    "2022_2024,FPG-only,163,sex,2,57,30.3582507965293,22.6501572629045,38.066344330154",
+    "2022_2024,HbA1c-only,139,sex,1,60,50.1648982089171,40.2760222110598,60.0537742067744",
+    "2022_2024,HbA1c-only,139,sex,2,79,49.8351017910829,39.9462257932256,59.7239777889402",
+    "2022_2024,Both,221,sex,1,136,69.0997439279124,62.043836564156,76.1556512916687",
+    "2022_2024,Both,221,sex,2,85,30.9002560720876,23.8443487083313,37.956163435844",
+    "2022_2024,FPG-only,163,income,1,14,6.72279783287864,2.34790441283396,11.0976912529233",
+    "2022_2024,FPG-only,163,income,2,35,22.1056442264581,14.4264768860808,29.7848115668354",
+    "2022_2024,FPG-only,163,income,3,27,15.0459892368484,9.00535293230107,21.0866255413958",
+    "2022_2024,FPG-only,163,income,4,50,33.8020791214066,25.1095283299934,42.4946299128199",
+    "2022_2024,FPG-only,163,income,5,37,22.3234895824082,15.2563960141995,29.3905831506169",
+    "2022_2024,HbA1c-only,139,income,1,37,22.2905459766124,14.6698370468008,29.911254906424",
+    "2022_2024,HbA1c-only,139,income,2,40,28.5353468836749,19.9498094237361,37.1208843436137",
+    "2022_2024,HbA1c-only,139,income,3,26,20.3397978686398,12.8625690985293,27.8170266387504",
+    "2022_2024,HbA1c-only,139,income,4,15,11.2924956756426,4.28089150194325,18.3040998493419",
+    "2022_2024,HbA1c-only,139,income,5,21,17.5418135954302,10.1407445300292,24.9428826608312",
+    "2022_2024,Both,221,income,1,35,11.6578117018236,7.32912408857566,15.9864993150715",
+    "2022_2024,Both,221,income,2,46,16.6228328231505,11.5998237671486,21.6458418791525",
+    "2022_2024,Both,221,income,3,55,25.5929972674789,18.6990079378532,32.4869865971046",
+    "2022_2024,Both,221,income,4,44,23.1377264985081,16.518418584451,29.7570344125652",
+    "2022_2024,Both,221,income,5,41,22.9886317090389,16.3212747372311,29.6559886808467",
+    "2022_2024_converted,FPG-only,141,age,30,10,11.0672231464113,3.68262562674047,18.4518206660821",
+    "2022_2024_converted,FPG-only,141,age,40,15,12.0508301435013,5.34198800939546,18.7596722776072",
+    "2022_2024_converted,FPG-only,141,age,50,46,37.6364057654841,27.9333364642931,47.339475066675",
+    "2022_2024_converted,FPG-only,141,age,60,47,28.6558091908665,20.5401455906643,36.7714727910688",
+    "2022_2024_converted,FPG-only,141,age,70,23,10.5897317537368,5.96266384830164,15.216799659172",
+    "2022_2024_converted,HbA1c-only,211,age,30,4,4.07275860921767,-0.145604665889993,8.29112188432532",
+    "2022_2024_converted,HbA1c-only,211,age,40,10,7.80988243501568,2.75620771570209,12.8635571543293",
+    "2022_2024_converted,HbA1c-only,211,age,50,37,21.3003484357421,14.9663784149095,27.6343184565747",
+    "2022_2024_converted,HbA1c-only,211,age,60,64,27.5552978368979,21.7055092703806,33.4050864034151",
+    "2022_2024_converted,HbA1c-only,211,age,70,96,39.2617126831267,32.0948804874172,46.4285448788362",
+    "2022_2024_converted,Both,243,age,30,10,6.31185437533077,2.34514986358375,10.2785588870778",
+    "2022_2024_converted,Both,243,age,40,44,22.92371359963,16.7995374198077,29.0478897794522",
+    "2022_2024_converted,Both,243,age,50,69,32.6382849428246,25.718361399829,39.5582084858202",
+    "2022_2024_converted,Both,243,age,60,62,22.1470668294065,16.3307311603804,27.9634024984326",
+    "2022_2024_converted,Both,243,age,70,58,15.9790802528082,11.2811378708048,20.6770226348115",
+    "2022_2024_converted,FPG-only,141,sex,1,90,68.32964662389,59.8640645643313,76.7952286834486",
+    "2022_2024_converted,FPG-only,141,sex,2,51,31.67035337611,23.2047713165514,40.1359354356687",
+    "2022_2024_converted,HbA1c-only,211,sex,1,98,52.3687799371915,44.4044722764906,60.3330875978925",
+    "2022_2024_converted,HbA1c-only,211,sex,2,113,47.6312200628085,39.6669124021075,55.5955277235094",
+    "2022_2024_converted,Both,243,sex,1,152,69.948412797264,63.3803697654164,76.5164558291117",
+    "2022_2024_converted,Both,243,sex,2,91,30.051587202736,23.4835441708883,36.6196302345836",
+    "2022_2024_converted,FPG-only,141,income,1,13,7.55003636511531,2.61592866690343,12.4841440633272",
+    "2022_2024_converted,FPG-only,141,income,2,33,23.9600400652693,15.5118586202992,32.4082215102394",
+    "2022_2024_converted,FPG-only,141,income,3,23,15.1166441038549,8.52896587702366,21.7043223306862",
+    "2022_2024_converted,FPG-only,141,income,4,42,34.5686564872591,25.0482747516616,44.0890382228566",
+    "2022_2024_converted,FPG-only,141,income,5,30,18.8046229785014,12.0099247118774,25.5993212451253",
+    "2022_2024_converted,HbA1c-only,211,income,1,49,18.3001978565631,12.7629629876713,23.8374327254548",
+    "2022_2024_converted,HbA1c-only,211,income,2,56,27.0209970080633,19.9372220803306,34.1047719357959",
+    "2022_2024_converted,HbA1c-only,211,income,3,40,19.2289676490357,13.4014025485224,25.056532749549",
+    "2022_2024_converted,HbA1c-only,211,income,4,29,14.7131996938696,8.77513533618916,20.6512640515501",
+    "2022_2024_converted,HbA1c-only,211,income,5,37,20.7366377924683,13.6627057513909,27.8105698335458",
+    "2022_2024_converted,Both,243,income,1,36,10.7471331348139,6.76558823223981,14.7286780373879",
+    "2022_2024_converted,Both,243,income,2,48,15.9344106165978,11.2182930488882,20.6505281843073",
+    "2022_2024_converted,Both,243,income,3,59,24.6871953393798,18.2260048936744,31.1483857850853",
+    "2022_2024_converted,Both,243,income,4,52,23.5398836976082,17.2618836926834,29.817883702533",
+    "2022_2024_converted,Both,243,income,5,48,25.0913772116003,18.3236001252587,31.8591542979419"
+  ),collapse="\n"),check.names=FALSE,stringsAsFactors=FALSE),
+  profile_tests=read.csv(text=paste(c(
+    "scenario,variable,Wald_p,RaoScott_p",
+    "original_all,age,6.8746528156287e-13,3.22943032456229e-10",
+    "original_all,sex,2.56806247605228e-08,3.10744017272039e-08",
+    "original_all,income,0.0016845598800273,0.0050240472307063",
+    "converted_all,age,3.57457331293706e-14,2.34102668013001e-11",
+    "converted_all,sex,6.06147320553169e-08,6.01675571175037e-08",
+    "converted_all,income,0.0057308962117898,0.0100342299896041",
+    "2019_2021,age,6.35173705422091e-06,0.0001335858215656",
+    "2019_2021,sex,1.45471230746076e-05,2.67434845105744e-05",
+    "2019_2021,income,0.594952498446144,0.605997324403848",
+    "2022_2024,age,1.6582201622243e-10,2.88867739627078e-07",
+    "2022_2024,sex,0.0038190438342943,0.0028404133375877",
+    "2022_2024,income,5.60125585533272e-05,9.3577470166944e-05",
+    "2022_2024_converted,age,2.1498661582565e-10,2.45878665286899e-07",
+    "2022_2024_converted,sex,0.0030011319697107,0.002261366265537",
+    "2022_2024_converted,income,0.0003240177524209,0.0005694554055953"
+  ),collapse="\n"),check.names=FALSE,stringsAsFactors=FALSE)
+)
+compare_aggregate <- function(actual, expected, keys, tol=1e-6) {
+  stopifnot(setequal(names(actual),names(expected)),nrow(actual)==nrow(expected))
+  key <- function(d) do.call(paste,c(lapply(d[keys],as.character),sep="|"))
+  ka <- key(actual); ke <- key(expected)
+  stopifnot(!anyDuplicated(ka),!anyDuplicated(ke),setequal(ka,ke))
+  actual <- actual[match(ke,ka),names(expected),drop=FALSE]
+  err <- 0
+  for (nm in names(expected)) {
+    a <- actual[[nm]]; b <- expected[[nm]]
+    if(is.numeric(b)) {
+      stopifnot(is.numeric(a),all(is.finite(a)),all(is.finite(b)))
+      delta <- abs(a-b); err <- max(err,delta)
+      # Tight combined absolute/relative tolerance; small p-values are compared on a relative scale.
+      if(nm %in% c('Wald_p','RaoScott_p')) {
+        stopifnot(all(delta <= 1e-12 + 1e-5*abs(b)))
+      } else stopifnot(all(delta <= tol + 1e-8*abs(b)))
+    } else stopifnot(identical(as.character(a),as.character(b)))
+  }
+  err
+}
+key4 <- c('scenario','endpoint','criterion','model')
+extra_keys <- list(additional_estimates=key4,quintile_margins=c(key4,'q'),
+                   positive_profiles=c('scenario','pattern','variable','level'),profile_tests=c('scenario','variable'))
+extra_qa <- data.frame(file=names(extra), rows=vapply(extra,nrow,integer(1)),
+                       max_absolute_difference=vapply(names(extra),function(nm)compare_aggregate(extra[[nm]],expected_reference[[nm]],extra_keys[[nm]]),numeric(1)))
+record_qa('Aggregate numerical reproducibility check (375 rows)',extra_qa)
+rm(expected_reference)
+
+
+pub_main <- out
+pub_supp <- out
+write_en <- function(x,name,folder=out) {
+  stopifnot(is.data.frame(x),nrow(x)>0L)
+  path <- file.path(folder,paste0(name,'.csv'))
+  if(file.exists(path)) stop('Duplicate output name: ',basename(path))
+  write.csv(x,path,row.names=FALSE,na='',fileEncoding='UTF-8')
+}
+table1_en <- table1
+stopifnot(nrow(table1_en)==17L)
+table1_en$Characteristics <- c('Participants, n','Weighted share, %','Age, y; weighted mean (SD)',
+ 'Women, n (weighted %)','Education, valid n','Elementary or less, n (weighted %)',
+ 'Middle school, n (weighted %)','High school, n (weighted %)','College or higher, n (weighted %)',
+ 'Education missing, n','BMI, valid n','BMI, kg/m2; weighted mean (SD)','FPG, mg/dL; weighted mean (SD)',
+ 'HbA1c, %; weighted mean (SD)','Surveyed 2022-2024, n (weighted %)',
+ 'Either-test diabetes, n (weighted %)','Undiagnosed among either-test diabetes, n (weighted %)')
+# Table_1_characteristics.csv ----
+write_en(table1_en,'Table_1_characteristics')
+rt <- getres('Table2_rates'); gp <- getres('Table3_predictive_margins_gap')
+ix <- match(paste(rt$type,rt$criterion),paste(gp$type,gp$criterion));stopifnot(!anyNA(ix),nrow(rt)==6L)
+T2 <- data.frame(domain=ifelse(rt$type=='Conditional','Diabetes','All adults'),endpoint='Undiagnosed',
+ criterion=ifelse(rt$criterion=='Combined','Either',rt$criterion),n=rt$n,cases=rt$events,
+ weighted_pct=rt$estimate,weighted_low=rt$low,weighted_high=rt$high,
+ gp[ix,c('Q1','Q5','RD','RD_low','RD_high','RR','RR_low','RR_high')],check.names=FALSE)
+prev <- subset(extra$additional_estimates,scenario=='original_all' & endpoint=='Prevalence' & model=='spline4')
+prev$domain <- 'All adults (diabetes prevalence)'
+T2 <- rbind(T2,prev[,names(T2),drop=FALSE]);rownames(T2)<-NULL
+stopifnot(nrow(T2)==9L,all(T2$n[7:9]==28928L),all(T2$cases[7:9]==c(4712,4863,5181)))
+base_extra <- subset(extra$additional_estimates,scenario=='original_all' & endpoint=='Undiagnosed' & model=='spline4')
+stopifnot(identical(as.character(T2$criterion[4:6]),as.character(base_extra$criterion)),
+          max(abs(as.matrix(T2[4:6,c('RD','RD_low','RD_high')])-as.matrix(base_extra[,c('RD','RD_low','RD_high')])))<1e-6)
+# Table_2_undiagnosed_and_prevalence.csv ----
+write_en(T2,'Table_2_undiagnosed_and_prevalence')
+# Table 3 panels remain one manuscript table, separate CSVs for layout.
+rename_criterion <- function(x) {if('criterion' %in% names(x)) x$criterion <- ifelse(x$criterion=='Combined','Either',x$criterion);x}
+# Table_3A_income_OR.csv ----
+write_en(rename_criterion(getres('Table4_income_OR')),'Table_3A_income_OR')
+# Table_3B_joint_interactions.csv ----
+write_en(getres('Table5_interactions'),'Table_3B_joint_interactions')
+# Supplementary exports: underlying complete aggregate data for each numbered table/panel.
+# These are machine-readable source tables rather than typeset Word tables.
+sp <- function(x,name) write_en(rename_criterion(x),name,pub_supp)
+# Table_S1_income_distribution_and_exclusions.csv ----
+sp(getres('new_income_audit'),'Table_S1_income_distribution_and_exclusions')
+# Table_S2_marginal_probabilities.csv ----
+sp(getres('new_all_margins'),'Table_S2_marginal_probabilities')
+tost <- getres('new_tost')
+selected_S18 <- with(tost,type=='Conditional' & !grepl('Intersection',comparison) & ((scale=='ratio_OR'&lower==.90&upper==1.11)|(scale=='RD_diff_pp'&lower== -3&upper==3)))
+stopifnot(nrow(tost)==72L,sum(selected_S18)==6L)
+# Table_S3_all_equivalence_tests.csv ----
+sp(tost,'Table_S3_all_equivalence_tests')
+# Table_S4A_pattern_totals.csv ----
+sp(p0,'Table_S4A_pattern_totals')
+# Table_S4B_positive_test_profiles.csv ----
+sp(getres('Table6_pattern_profiles'),'Table_S4B_positive_test_profiles')
+# Table_S4C_joint_Wald.csv ----
+sp(getres('new_profile_Wald'),'Table_S4C_joint_Wald')
+# Table_S4D_Rao_Scott.csv ----
+sp(getres('new_profile_RaoScott'),'Table_S4D_Rao_Scott')
+# Table_S5_anemia_prevalence.csv ----
+sp(getres('new_anemia_pattern'),'Table_S5_anemia_prevalence')
+# Table_S6_change_after_anemia_exclusion.csv ----
+sp(getres('new_anemia_change_after_exclusion'),'Table_S6_change_after_anemia_exclusion')
+# Table_S7_anemia_sensitivity_interactions.csv ----
+sp(getres('new_anemia_interaction'),'Table_S7_anemia_sensitivity_interactions')
+# Table_S8_joint_interactions.csv ----
+sp(getres('new_interactions'),'Table_S8_joint_interactions')
+english_age <- function(x) {
+ names(x)<-c('design','age_model','domain','criterion','n','cases','Q1','Q5','Q5_OR_CI','trend_OR_CI','trend_p','RD_CI','RR_CI','joint_trend_p','joint_categorical_p','strata','PSUs','design_df')
+ x$design<-ifelse(x$design=='원래 kstrata','Original strata','Year by strata')
+ x$age_model<-unname(c('연속형'='Linear','범주형'='Grouped','자연 3차 스플라인'='Spline4')[x$age_model])
+ x$domain<-ifelse(x$domain=='유병자','Diabetes','All adults');x$criterion<-ifelse(x$criterion=='통합기준','Either',x$criterion)
+ stopifnot(!anyNA(x));x
+}
+age_design <- unique(rbind(english_age(s17),english_age(s18)))
+age_design$panel_S9A <- age_design$age_model=='Linear'
+age_design$panel_S9B <- age_design$design=='Original strata'
+stopifnot(nrow(age_design)==24L)
+# Table_S9A_design_comparison.csv ----
+sp(english_age(s17),'Table_S9A_design_comparison')
+# Table_S9B_original_age_models.csv ----
+sp(english_age(s18),'Table_S9B_original_age_models')
+cal <- getres('new_calibration');cal$absolute_error_pp <- 100*abs(cal$observed-cal$predicted)
+# Store the detailed calibration values once, with model-level mean error available on each row.
+cal_groups <- aggregate(absolute_error_pp~type+criterion+model,cal,mean)
+names(cal_groups)[4] <- 'mean_absolute_error_pp'
+cal <- merge(cal,cal_groups,by=c('type','criterion','model'),sort=FALSE)
+# Table_S9C_apparent_calibration.csv ----
+sp(cal,'Table_S9C_apparent_calibration')
+age_period <- subset(extra$additional_estimates,endpoint=='Undiagnosed')
+age_period$panel_S9D <- age_period$scenario=='original_all'
+age_period$panel_S23 <- age_period$model=='spline4'
+stopifnot(nrow(age_period)==27L,sum(age_period$panel_S9D)==15L,sum(age_period$panel_S23)==15L)
+# Table_S9D_additional_age_models.csv ----
+sp(subset(extra$additional_estimates,scenario=='original_all' & endpoint=='Undiagnosed'),'Table_S9D_additional_age_models')
+period_original <- getres('Supplementary_Table4_period')
+period_original$method <- 'Original'
+period_conversion <- getres('Supplementary_Table16_HbA1c_conversion')
+period_key <- function(x) paste(x$criterion,x$period,x$method,sep='|')
+period_match <- match(period_key(period_original),period_key(period_conversion))
+shared <- which(!is.na(period_match))
+stopifnot(length(shared)==4L)
+period_numeric <- setdiff(names(period_original),c('criterion','period','method'))
+stopifnot(isTRUE(all.equal(period_original[shared,period_numeric],period_conversion[period_match[shared],period_numeric],check.attributes=FALSE,tolerance=1e-9)))
+period_combined <- rbind(period_original[is.na(period_match),names(period_conversion),drop=FALSE],period_conversion)
+period_combined$panel_S10A <- with(period_combined,method=='Original' & period!='All')
+period_combined$panel_S10E <- period_combined$criterion!='FPG'
+stopifnot(nrow(period_combined)==14L,sum(period_combined$panel_S10A)==6L,sum(period_combined$panel_S10E)==12L)
+# Table_S10A_period_estimates.csv ----
+sp(getres('Supplementary_Table4_period'),'Table_S10A_period_estimates')
+# Table_S10B_period_interactions.csv ----
+sp(getres('Supplementary_Table5_period_interaction'),'Table_S10B_period_interactions')
+# Table_S10C_complete_case.csv ----
+sp(getres('Supplementary_Table6_complete_case'),'Table_S10C_complete_case')
+# Table_S10D_fasting_sensitivity.csv ----
+sp(getres('Supplementary_Table7_HbA1c_fasting'),'Table_S10D_fasting_sensitivity')
+# Table_S10E_conditional_conversion.csv ----
+sp(period_conversion,'Table_S10E_conditional_conversion')
+# Table_S11_subgroup_probabilities.csv ----
+sp(s9out,'Table_S11_subgroup_probabilities')
+# Table_S12_direct_age_standardization.csv ----
+sp(getres('Supplementary_Table14_direct_standardization'),'Table_S12_direct_age_standardization')
+# Table_S13_hemoglobin_availability.csv ----
+sp(getres('new_hb_availability'),'Table_S13_hemoglobin_availability')
+# Table_S14_HbA1c_minus_FPG.csv ----
+sp(getres('new_anemia_criterion_difference'),'Table_S14_HbA1c_minus_FPG')
+# Table_S15A_anemia_prevalence_contrasts.csv ----
+sp(getres('new_anemia_pattern_contrasts'),'Table_S15A_anemia_prevalence_contrasts')
+# Table_S15B_anemia_global_tests.csv ----
+sp(getres('new_anemia_pattern_global'),'Table_S15B_anemia_global_tests')
+cutoffs <- supp13_bounds;names(cutoffs)<-c('year','Q1_Q2','Q2_Q3','Q3_Q4','Q4_Q5')
+hh_year <- subset(.hh_out,grepl('^household_unweighted_[0-9]{4}$',stage)&quintile==1)
+cutoffs$households_n <- hh_year$total_n[match(cutoffs$year,as.integer(sub('household_unweighted_','',hh_year$stage)))]
+stopifnot(!anyNA(cutoffs$households_n))
+# Table_S16_annual_income_cutoffs_10000_KRW.csv ----
+sp(cutoffs,'Table_S16_annual_income_cutoffs_10000_KRW')
+# Table_S17_documentation_note.txt ----
+writeLines(c('KNHANES VIII (2019-2021) and IX (2022-2024) raw data user guides:',
+ 'Diagnosis/treatment coding: pp.104-105 in both guides.',
+ 'Laboratory methods and conversion: VIII p.299; IX pp.180-181,239.',
+ 'HbA1c conversion for sensitivity analyses: 1.034 x HbA1c - 0.0448 for 2022 onward; unconverted HbA1c in the primary analysis.'),
+ file.path(pub_supp,'Table_S17_documentation_note.txt'))
+# Table_S18_selected_equivalence.csv ----
+sp(tost[selected_S18,,drop=FALSE],'Table_S18_selected_equivalence')
+# Table_S19_dual_positive_sensitivity.csv ----
+sp(subset(getres('new_main_rates'),criterion=='Intersection'),'Table_S19_dual_positive_sensitivity')
+# Table_S20_equivalence_decisions.csv ----
+sp(tost[,c('type','comparison','scale','lower','upper','equivalent')],'Table_S20_equivalence_decisions')
+# Selected conditional subgroup contrasts with joint covariance
+bef <- getres('new_anemia_criterion_difference');chg <- getres('new_anemia_change_after_exclusion')
+sel <- data.frame(scenario=c('Nonanemic','Nonanemic','Nonanemic age30to65'),group=c('sex','age','sex'),level=c('Female','70+','Female'))
+S21 <- do.call(rbind,lapply(seq_len(nrow(sel)),function(i){
+ a<-sel[i,]; bs<-if(a$scenario=='Nonanemic')'Hb measured' else 'Hb measured age30to65'
+ f<-function(z,s) z[z$scenario==s&z$type=='Conditional'&z$group==a$group&z$level==a$level,c('estimate','low','high'),drop=FALSE]
+ b<-f(bef,bs);af<-f(bef,a$scenario);ch<-f(chg,a$scenario);stopifnot(nrow(b)==1,nrow(af)==1,nrow(ch)==1)
+ names(b)<-paste0('before_',names(b));names(af)<-paste0('after_',names(af));names(ch)<-paste0('change_',names(ch));cbind(a,b,af,ch)
+}))
+# Table_S21_selected_anemia_contrasts.csv ----
+sp(S21,'Table_S21_selected_anemia_contrasts')
+# Verify agreement between the baseline and expanded profile analyses.
+baseline_profiles <- getres('Table6_pattern_profiles')
+baseline_profiles$pattern <- sub(' only$','-only',baseline_profiles$pattern)
+baseline_profiles$level <- ifelse(baseline_profiles$variable=='a',substr(baseline_profiles$level,1,2),ifelse(baseline_profiles$variable=='sex_f',ifelse(baseline_profiles$level=='Male','1','2'),as.character(baseline_profiles$level)))
+baseline_profiles$variable <- unname(c(a='age',sex_f='sex',q='income')[as.character(baseline_profiles$variable)])
+ref_profiles <- subset(extra$positive_profiles,scenario=='original_all')
+profile_key <- function(x) paste(x$pattern,x$variable,x$level,sep='|')
+profile_ix <- match(profile_key(baseline_profiles),profile_key(ref_profiles))
+stopifnot(length(profile_ix)==36L,!anyNA(profile_ix),!anyDuplicated(profile_ix),
+ all(baseline_profiles$n==ref_profiles$count[profile_ix]),
+ max(abs(as.matrix(baseline_profiles[,c('estimate','low','high')])-as.matrix(ref_profiles[profile_ix,c('pct','low','high')])))<1e-6)
+baseline_tests <- subset(extra$profile_tests,scenario=='original_all')
+wald_tests <- getres('new_profile_Wald');rao_tests <- getres('new_profile_RaoScott')
+w_ix <- match(c('a','sex_f','q'),wald_tests$variable);r_ix <- match(c('age_grp','sex_f','income_q'),rao_tests$variable)
+t_ix <- match(c('age','sex','income'),baseline_tests$variable)
+stopifnot(!anyNA(c(w_ix,r_ix,t_ix)),
+ all(abs(wald_tests$p[w_ix]-baseline_tests$Wald_p[t_ix]) <= 1e-12+1e-5*abs(baseline_tests$Wald_p[t_ix])),
+ all(abs(rao_tests$p[r_ix]-baseline_tests$RaoScott_p[t_ix]) <= 1e-12+1e-5*abs(baseline_tests$RaoScott_p[t_ix])))
+# Table_S22A_profiles_by_conversion_and_period.csv ----
+sp(extra$positive_profiles,'Table_S22A_profiles_by_conversion_and_period')
+# Table_S22B_profile_global_tests.csv ----
+sp(extra$profile_tests,'Table_S22B_profile_global_tests')
+# Table_S23_population_burden_by_conversion_period.csv ----
+sp(subset(extra$additional_estimates,endpoint=='Undiagnosed' & model=='spline4'),'Table_S23_population_burden_by_conversion_period')
+# Table_S24_adjusted_diabetes_prevalence.csv ----
+sp(subset(extra$quintile_margins,endpoint=='Prevalence'),'Table_S24_adjusted_diabetes_prevalence')
+# Supplementary_sensitivity_quintile_margins.csv ----
+primary_margins <- rename_criterion(subset(getres('new_all_margins'),type=='Population'&criterion %in% C))
+extra_primary_margins <- subset(extra$quintile_margins,scenario=='original_all'&endpoint=='Undiagnosed'&model=='spline4')
+margin_ix <- match(paste(primary_margins$criterion,primary_margins$q),paste(extra_primary_margins$criterion,extra_primary_margins$q))
+stopifnot(length(margin_ix)==15L,!anyNA(margin_ix),!anyDuplicated(margin_ix),
+ max(abs(as.matrix(primary_margins[,c('estimate','low','high')])-as.matrix(extra_primary_margins[margin_ix,c('estimate','low','high')])))<1e-6)
+sp(subset(extra$quintile_margins,endpoint=='Undiagnosed' & !(scenario=='original_all' & model=='spline4')),'Supplementary_sensitivity_quintile_margins')
+# Supplementary_anemia_sensitivity_estimates.csv ----
+sp(getres('new_anemia_sensitivity'),'Supplementary_anemia_sensitivity_estimates')
+# Supplementary_income_pattern_distribution.csv ----
+sp(s8,'Supplementary_income_pattern_distribution')
+# Supplementary_criterion_probabilities.csv ----
+sp(getres('Supplementary_Table10A_criterion_probability'),'Supplementary_criterion_probabilities')
+# Supplementary_criterion_pairwise_OR.csv ----
+sp(getres('Supplementary_Table10B_pairwise_OR'),'Supplementary_criterion_pairwise_OR')
+# Supplementary_income_trend_OR_ratios.csv ----
+sp(getres('Supplementary_Table15_common_denominator_interaction_CI'),'Supplementary_income_trend_OR_ratios')
+# Supplementary_age_income_counts.csv ----
+sp(supp12_detail,'Supplementary_age_income_counts')
+# Supplementary_variable_coding.csv ----
+sp(coding_check,'Supplementary_variable_coding')
+# Household_income_distribution.csv ----
+write_en(.hh_out,'Household_income_distribution')
+# Raw_source_manifest.csv ----
+write_en(raw_manifest,'Raw_source_manifest')
+# Cohort_flow.csv ----
+write_en(flow,'Cohort_flow')
+# Figure_3_adjusted_income_probabilities.png ----
+plot_figure3 <- function() {
+ d <- subset(getres('new_all_margins'),criterion %in% C)
+ stopifnot(nrow(d)==30L)
+ png(file.path(pub_main,'Figure_3_adjusted_income_probabilities.png'),width=2400,height=1200,res=300)
+ on.exit(dev.off(),add=TRUE)
+ layout(matrix(c(1,2,3,3),nrow=2,byrow=TRUE),heights=c(9,1))
+ par(mar=c(4.4,4.7,2.8,1.0),las=1)
+ colors <- c('#222222','#0072B2','#D55E00');offset <- c(-.13,0,.13)
+ for(typ in c('Conditional','Population')) {
+  dd <- d[d$type==typ,];yrange <- range(c(0,dd$low,dd$high))
+  plot(1:5,rep(NA_real_,5),xlim=c(.7,5.3),ylim=yrange,xlab='Household income quintile',ylab='Adjusted undiagnosed proportion (%)',xaxt='n',main=if(typ=='Conditional')'A. Among people with diabetes' else 'B. Among all eligible adults')
+  axis(1,at=1:5,labels=paste0('Q',1:5))
+  for(i in seq_along(C)) { a<-dd[dd$criterion==C[i],];a<-a[order(a$q),];stopifnot(nrow(a)==5L);xx<-a$q+offset[i];lines(xx,a$estimate,col=colors[i],pch=14+i,lty=i,type='b',lwd=1.6);arrows(xx,a$low,xx,a$high,angle=90,code=3,length=.035,col=colors[i],lwd=1.2) }
+ }
+ par(mar=c(0,0,0,0))
+ plot.new(); legend('center',c('FPG','HbA1c','Either test'),col=colors,pch=15:17,lty=1:3,bty='n',horiz=TRUE,cex=.9)
+}
+plot_figure3()
+# Analysis_QA.txt ----
+expected_files <- c(
+ 'Figure_S1_annual_conditional_rates.png',
+ 'Figure_S2_crude_conditional_rates.png',
+ 'Figure_1_participant_flow.png',
+ 'Figure_S3_apparent_calibration.png',
+ 'Figure_2_positive_test_profiles.png',
+ 'Table_1_characteristics.csv',
+ 'Table_2_undiagnosed_and_prevalence.csv',
+ 'Table_3A_income_OR.csv',
+ 'Table_3B_joint_interactions.csv',
+ 'Table_S1_income_distribution_and_exclusions.csv',
+ 'Table_S2_marginal_probabilities.csv',
+ 'Table_S3_all_equivalence_tests.csv',
+ 'Table_S18_selected_equivalence.csv',
+ 'Table_S20_equivalence_decisions.csv',
+ 'Table_S4A_pattern_totals.csv',
+ 'Table_S5_anemia_prevalence.csv',
+ 'Table_S6_change_after_anemia_exclusion.csv',
+ 'Table_S7_anemia_sensitivity_interactions.csv',
+ 'Table_S8_joint_interactions.csv',
+ 'Table_S9A_design_comparison.csv',
+ 'Table_S9B_original_age_models.csv',
+ 'Table_S9C_apparent_calibration.csv',
+ 'Table_S9D_additional_age_models.csv',
+ 'Table_S23_population_burden_by_conversion_period.csv',
+ 'Table_S10A_period_estimates.csv',
+ 'Table_S10E_conditional_conversion.csv',
+ 'Table_S10B_period_interactions.csv',
+ 'Table_S10C_complete_case.csv',
+ 'Table_S10D_fasting_sensitivity.csv',
+ 'Table_S11_subgroup_probabilities.csv',
+ 'Table_S12_direct_age_standardization.csv',
+ 'Table_S13_hemoglobin_availability.csv',
+ 'Table_S14_HbA1c_minus_FPG.csv',
+ 'Table_S15A_anemia_prevalence_contrasts.csv',
+ 'Table_S15B_anemia_global_tests.csv',
+ 'Table_S16_annual_income_cutoffs_10000_KRW.csv',
+ 'Table_S17_documentation_note.txt',
+ 'Table_S19_dual_positive_sensitivity.csv',
+ 'Table_S21_selected_anemia_contrasts.csv',
+ 'Table_S4B_positive_test_profiles.csv',
+ 'Table_S22A_profiles_by_conversion_and_period.csv',
+ 'Table_S4C_joint_Wald.csv',
+ 'Table_S4D_Rao_Scott.csv',
+ 'Table_S22B_profile_global_tests.csv',
+ 'Table_S24_adjusted_diabetes_prevalence.csv',
+ 'Supplementary_sensitivity_quintile_margins.csv',
+ 'Supplementary_anemia_sensitivity_estimates.csv',
+ 'Supplementary_income_pattern_distribution.csv',
+ 'Supplementary_criterion_probabilities.csv',
+ 'Supplementary_criterion_pairwise_OR.csv',
+ 'Supplementary_income_trend_OR_ratios.csv',
+ 'Supplementary_age_income_counts.csv',
+ 'Supplementary_variable_coding.csv',
+ 'Household_income_distribution.csv',
+ 'Raw_source_manifest.csv',
+ 'Cohort_flow.csv',
+ 'Figure_3_adjusted_income_probabilities.png')
+stopifnot(setequal(list.files(out),expected_files),
+          all(file.exists(file.path(out,expected_files))),
+          length(list.files(out,pattern='[.]png$'))==6L,
+          !anyDuplicated(list.files(out)),
+          all(file.info(list.files(out,full.names=TRUE))$size>0))
+# A content-level duplicate check, not just a filename check.
+result_files <- list.files(out,full.names=TRUE)
+hashes <- tools::md5sum(result_files)
+stopifnot(!anyNA(hashes),!anyDuplicated(unname(hashes)))
+record_qa('Raw-to-CSV verification',preparation_status)
+record_qa('Result inventory',data.frame(file=basename(result_files),bytes=as.numeric(file.info(result_files)$size)))
+record_qa('Execution environment',sessionInfo())
+writeLines(enc2utf8(c('PASS: all analysis and numerical verification checks completed.',
+ '375 aggregate reference rows checked; no identical result files.',
+ 'Shared baseline profile, test, period and marginal-probability estimates cross-checked.',
+ 'Numbered supplementary tables are exported individually; overlapping estimates are intentional.',
+ qa_log)),file.path(out,'Analysis_QA.txt'),useBytes=TRUE)
+# Replace only the designated output folder after successful completion; restore on failure.
+backup <- NULL
+if(dir.exists(final_output)) {
+ backup <- tempfile('knhanes_previous_results_',tmpdir=project_dir)
+ if(!file.rename(final_output,backup)) stop('Close files in Results and retry; previous results retained.')
+} else if(file.exists(final_output)) stop('Results exists but is not a directory.')
+if(!file.rename(out,final_output)) {
+ if(!is.null(backup)) file.rename(backup,final_output)
+ stop('Unable to install new Results folder. Staged output: ',out)
+}
+if(!is.null(backup)) unlink(backup,recursive=TRUE)
+cat('\nPASS: complete analysis and verification.\nResults: ',normalizePath(final_output,winslash='/'),'\n',sep='')
+
+```
